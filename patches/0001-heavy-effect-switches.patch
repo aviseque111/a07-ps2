@@ -1,0 +1,338 @@
+diff --git a/pcsx2/Config.h b/pcsx2/Config.h
+index 21adcf1..5b6f878 100644
+--- a/pcsx2/Config.h
++++ b/pcsx2/Config.h
+@@ -843,11 +843,15 @@ struct Pcsx2Config
+ 					EnableAudioCapture : 1,
+ 					EnableAudioCaptureParameters : 1,
+ 					OrganizeSnapshotsByGame : 1,
+-					OrganizeVideoCaptureByGame : 1;
++					OrganizeVideoCaptureByGame : 1,
++					SkipHeavyGlowEffects : 1,
++					SkipHeavyCloudyEffects : 1;
+ 			};
+ 		};
+ 
+ 		int VsyncQueueSize = 2;
++		/// Full 640x448 pictures a group of see-through draws may cover per field before it is left out.
++		int HeavyEffectLimit = 4;
+ 
+ 		float FramerateNTSC = DEFAULT_FRAME_RATE_NTSC;
+ 		float FrameratePAL = DEFAULT_FRAME_RATE_PAL;
+diff --git a/pcsx2/GS/Renderers/HW/GSHeavyEffects.h b/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
+new file mode 100644
+index 0000000..b4af304
+--- /dev/null
++++ b/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
+@@ -0,0 +1,151 @@
++// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
++// SPDX-License-Identifier: GPL-3.0+
++
++#pragma once
++
++#include "GS/GSRegs.h"
++#include "GS/Renderers/Common/GSVertex.h"
++
++#include <algorithm>
++#include <cmath>
++#include <unordered_map>
++
++/// Finds large stacks of see-through layers (typically fire, smoke, explosions and dust), so that the
++/// renderer can leave them out on GPUs which cannot fill them fast enough.
++///
++/// The GS is never told what a triangle depicts. Draws are therefore grouped by the texture and blend
++/// equation they use, and a group counts as heavy once the area it covers within one video field passes
++/// a limit. This is a guess about the picture, not emulation: anything built the same way is caught too.
++/// Needs proper testing across games.
++class GSHeavyEffects
++{
++public:
++	enum class Kind : u8
++	{
++		None,
++		Glow, ///< Added on top of the picture: it can only make pixels brighter.
++		Cloudy, ///< Mixed with or taken away from the picture: it can hide or darken what is behind.
++	};
++
++	/// The unit of the limit setting: one full 640x448 picture at the console's own resolution.
++	static constexpr float PIXELS_PER_SCREEN = 640.0f * 448.0f;
++
++	/// How many fields a group stays left out after it was last heavy. Games which draw a picture every
++	/// second or third field would otherwise show the effect again and again.
++	static constexpr u32 HOLD_FIELDS = 4;
++
++	static Kind Classify(const GIFRegALPHA& alpha)
++	{
++		// The GS computes (A - B) * C + D, with A/B/D picking Cs, Cd or zero, and C picking As, Ad or FIX.
++		// Blending by the destination's alpha is mostly used for shadows and screen effects, so leave it.
++		if (alpha.C != 0 && alpha.C != 2)
++			return Kind::None;
++
++		if (alpha.A == 0 && alpha.B == 2 && alpha.D == 1) // Cs * C + Cd
++			return Kind::Glow;
++
++		if ((alpha.A == 0 && alpha.B == 1 && alpha.D == 1) || // (Cs - Cd) * C + Cd
++			(alpha.A == 1 && alpha.B == 0 && alpha.D == 0) || // (Cd - Cs) * C + Cs
++			(alpha.A == 2 && alpha.B == 0 && alpha.D == 1)) // Cd - Cs * C
++		{
++			return Kind::Cloudy;
++		}
++
++		return Kind::None;
++	}
++
++	/// Estimates how many pixels the primitives cover inside the scissor rectangle, overlaps counted each time.
++	/// A triangle which crosses the edge is scaled by the part of its bounding box that is inside.
++	static float CoveredPixels(const GSVertex* vertices, const u16* indices, u32 index_count, bool sprites,
++		const GIFRegXYOFFSET& offset, const GSVector4i& scissor)
++	{
++		const int ofx = static_cast<int>(offset.OFX);
++		const int ofy = static_cast<int>(offset.OFY);
++		const float left = static_cast<float>(scissor.x), top = static_cast<float>(scissor.y);
++		const float right = static_cast<float>(scissor.z), bottom = static_cast<float>(scissor.w);
++		const u32 corners = sprites ? 2 : 3;
++		float total = 0.0f;
++
++		for (u32 i = 0; i + corners <= index_count; i += corners)
++		{
++			float x[3], y[3];
++			for (u32 c = 0; c < corners; c++)
++			{
++				const GSVertex& v = vertices[indices[i + c]];
++				x[c] = static_cast<float>(static_cast<int>(v.XYZ.X) - ofx) / 16.0f;
++				y[c] = static_cast<float>(static_cast<int>(v.XYZ.Y) - ofy) / 16.0f;
++			}
++			if (sprites)
++			{
++				x[2] = x[1];
++				y[2] = y[1];
++			}
++
++			const float min_x = std::min({x[0], x[1], x[2]}), max_x = std::max({x[0], x[1], x[2]});
++			const float min_y = std::min({y[0], y[1], y[2]}), max_y = std::max({y[0], y[1], y[2]});
++			const float inside = std::max(std::min(max_x, right) - std::max(min_x, left), 0.0f) *
++								 std::max(std::min(max_y, bottom) - std::max(min_y, top), 0.0f);
++			if (inside <= 0.0f)
++				continue;
++
++			if (sprites)
++			{
++				total += inside;
++			}
++			else
++			{
++				const float area = std::abs((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])) * 0.5f;
++				total += area * (inside / ((max_x - min_x) * (max_y - min_y)));
++			}
++		}
++
++		return total;
++	}
++
++	/// Counts a draw towards its group. Returns true if the draw should be left out.
++	bool Add(const GIFRegTEX0& tex0, const GIFRegALPHA& alpha, float pixels, float limit_screens)
++	{
++		const u64 key = static_cast<u64>(tex0.TBP0) | (static_cast<u64>(tex0.PSM) << 14) |
++						(static_cast<u64>(alpha.A | (alpha.B << 2) | (alpha.C << 4) | (alpha.D << 6)) << 20);
++		Group& group = m_groups[key];
++		group.screens += pixels / PIXELS_PER_SCREEN;
++
++		if (group.hold == 0 && group.screens <= limit_screens)
++			return false;
++
++		m_skipped_draws++;
++		m_skipped_screens += pixels / PIXELS_PER_SCREEN;
++		return true;
++	}
++
++	/// Call after each video field in which something happened.
++	void EndField(float limit_screens)
++	{
++		for (auto it = m_groups.begin(); it != m_groups.end();)
++		{
++			Group& group = it->second;
++			if (group.screens > limit_screens)
++				group.hold = HOLD_FIELDS;
++			else if (group.hold > 0)
++				group.hold--;
++			group.screens = 0.0f;
++			it = (group.hold == 0) ? m_groups.erase(it) : std::next(it);
++		}
++		m_skipped_draws = 0;
++		m_skipped_screens = 0.0f;
++	}
++
++	u32 SkippedDraws() const { return m_skipped_draws; }
++	float SkippedScreens() const { return m_skipped_screens; }
++
++private:
++	struct Group
++	{
++		float screens = 0.0f; ///< Area covered so far in this field.
++		u32 hold = 0; ///< Fields left for which the group stays left out.
++	};
++
++	std::unordered_map<u64, Group> m_groups;
++	u32 m_skipped_draws = 0;
++	float m_skipped_screens = 0.0f;
++};
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+index 6161dc8..8a4f92b 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+@@ -143,6 +143,16 @@ void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
+ 	m_skip = 0;
+ 	m_skip_offset = 0;
+ 
++	if (!idle_frame)
++	{
++		if (m_heavy_effects.SkippedDraws() > 0)
++		{
++			DevCon.WriteLn("HW: Left out %u heavy effect draws covering %.1f screens",
++				m_heavy_effects.SkippedDraws(), m_heavy_effects.SkippedScreens());
++		}
++		m_heavy_effects.EndField(static_cast<float>(GSConfig.HeavyEffectLimit));
++	}
++
+ 	GSRenderer::VSync(field, registers_written, idle_frame);
+ }
+ 
+@@ -9432,6 +9442,50 @@ void GSRendererHW::ResetStates()
+ 	memset(static_cast<void*>(&m_conf), 0, reinterpret_cast<const char*>(&m_conf.cb_vs) - reinterpret_cast<const char*>(&m_conf));
+ }
+ 
++// Which kind of see-through effect this draw could be, going by the GS registers alone.
++GSHeavyEffects::Kind GSRendererHW::HeavyEffectCandidate(const GSTextureCache::Target* ds) const
++{
++	if (!GSConfig.SkipHeavyGlowEffects && !GSConfig.SkipHeavyCloudyEffects)
++		return GSHeavyEffects::Kind::None;
++
++	// Textured and blended shapes which are hidden by nearer objects, i.e. things placed in the 3D scene.
++	// Menus, subtitles and whole-screen filters normally skip the depth test.
++	if (!PRIM->ABE || !PRIM->TME || !ds || !m_cached_ctx.TEST.ZTE || m_cached_ctx.TEST.ZTST < ZTST_GEQUAL ||
++		(m_vt.m_primclass != GS_TRIANGLE_CLASS && m_vt.m_primclass != GS_SPRITE_CLASS))
++	{
++		return GSHeavyEffects::Kind::None;
++	}
++
++	const GSHeavyEffects::Kind kind = GSHeavyEffects::Classify(m_context->ALPHA);
++	if ((kind == GSHeavyEffects::Kind::Glow && !GSConfig.SkipHeavyGlowEffects) ||
++		(kind == GSHeavyEffects::Kind::Cloudy && !GSConfig.SkipHeavyCloudyEffects))
++	{
++		return GSHeavyEffects::Kind::None;
++	}
++
++	return kind;
++}
++
++// Whether not submitting the finished draw leaves everything later draws depend on as it was.
++bool GSRendererHW::CanLeaveOutDraw(const GSTextureCache::Target* rt, const GSTextureCache::Source* tex) const
++{
++	// It must show colour, and must not write depth in either pass.
++	if (!rt || m_conf.colormask.wrgba == 0 || m_conf.depth.zwe ||
++		(m_conf.alpha_second_pass.enable && m_conf.alpha_second_pass.depth.zwe))
++	{
++		return false;
++	}
++
++	// Reading a picture the game has drawn itself points to a screen effect rather than a particle.
++	if (!tex || tex->IsFromTarget() || m_conf.tex_hazard != GSHWDrawConfig::TEX_HAZARD_NONE)
++		return false;
++
++	// Draws which take part in a longer sequence inside the renderer have to run.
++	return !m_channel_shuffle && !m_conf.ps.shuffle && !m_conf.ps.IsFeedbackLoopDepth() && !m_conf.ps.HasDepthROV() &&
++		   m_conf.colclip_mode == GSHWDrawConfig::ColClipMode::NoModify &&
++		   m_conf.destination_alpha == GSHWDrawConfig::DestinationAlphaMode::Off;
++}
++
+ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Target* ds, GSTextureCache::Source* tex, const TextureMinMaxResult& tmm)
+ {
+ #ifdef ENABLE_OGL_DEBUG
+@@ -9445,6 +9499,12 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
+ 
+ 	const GSDrawingEnvironment& env = *m_draw_env;
+ 
++	// Measured here, before anything below rewrites the vertex list.
++	const GSHeavyEffects::Kind heavy_kind = HeavyEffectCandidate(ds);
++	const float heavy_pixels = (heavy_kind == GSHeavyEffects::Kind::None) ? 0.0f :
++		GSHeavyEffects::CoveredPixels(m_vertex->buff, m_index->buff, m_index->tail,
++			m_vt.m_primclass == GS_SPRITE_CLASS, m_context->XYOFFSET, m_context->scissor.in);
++
+ 	DATEOptions date_options;
+ 	date_options.enabled = rt && m_cached_ctx.TEST.DATE && m_cached_ctx.FRAME.PSM != PSMCT24;
+ 	date_options.primid = false;
+@@ -9697,7 +9757,14 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
+ 		GSHWDrawConfig::DumpConfig(GetDrawDumpPath("%05d_hwconfig.txt", s_n), m_conf);
+ 	}
+ 
+-	if (!m_channel_shuffle_width)
++	const bool leave_out = heavy_kind != GSHeavyEffects::Kind::None && CanLeaveOutDraw(rt, tex) &&
++		m_heavy_effects.Add(m_cached_ctx.TEX0, m_context->ALPHA, heavy_pixels, static_cast<float>(GSConfig.HeavyEffectLimit));
++	if (leave_out)
++	{
++		DevCon.WriteLn("HW: Leaving out draw %lld (%s, %.2f screens)", s_n,
++			(heavy_kind == GSHeavyEffects::Kind::Glow) ? "glow" : "cloudy", heavy_pixels / GSHeavyEffects::PIXELS_PER_SCREEN);
++	}
++	else if (!m_channel_shuffle_width)
+ 		g_gs_device->RenderHW(m_conf);
+ 	else
+ 		m_last_rt = rt;
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.h b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+index 6adcc67..81525eb 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.h
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include "GSHeavyEffects.h"
+ #include "GSTextureCache.h"
+ #include "GS/Renderers/Common/GSFunctionMap.h"
+ #include "GS/Renderers/Common/GSRenderer.h"
+@@ -213,6 +214,8 @@ private:
+ 	void RoundSpriteOffset();
+ 
+ 	void DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Target* ds, GSTextureCache::Source* tex, const TextureMinMaxResult& tmm);
++	GSHeavyEffects::Kind HeavyEffectCandidate(const GSTextureCache::Target* ds) const;
++	bool CanLeaveOutDraw(const GSTextureCache::Target* rt, const GSTextureCache::Source* tex) const;
+ 
+ 	void ResetStates();
+ 	void HandleFlatShadedVertices();
+@@ -339,6 +342,7 @@ private:
+ 	GIFRegALPHA m_optimized_blend = {}; // Save for ROV setup
+ 
+ 	GSHWDrawConfig m_conf = {};
++	GSHeavyEffects m_heavy_effects;
+ 	HWCachedCtx m_cached_ctx;
+ 
+ 	// software sprite renderer state
+diff --git a/pcsx2/Pcsx2Config.cpp b/pcsx2/Pcsx2Config.cpp
+index 51c34b9..48374f7 100644
+--- a/pcsx2/Pcsx2Config.cpp
++++ b/pcsx2/Pcsx2Config.cpp
+@@ -848,6 +848,7 @@ bool Pcsx2Config::GSOptions::OptionsAreEqual(const GSOptions& right) const
+ 		OpEqu(MoveHandlerFunctionId) &&
+ 		OpEqu(SkipDrawEnd) &&
+ 		OpEqu(SkipDrawStart) &&
++		OpEqu(HeavyEffectLimit) &&
+ 
+ 		OpEqu(UserHacks_AutoFlush) &&
+ 		OpEqu(UserHacks_HalfPixelOffset) &&
+@@ -1031,6 +1032,8 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
+ 	SettingsWrapBitBoolEx(SaveDrawStats, "SaveDrawStats");
+ 	SettingsWrapBitBoolEx(SaveFrameStats, "SaveFrameStats");
+ 	SettingsWrapBitBoolEx(SaveHWConfig, "SaveHWConfig");
++	SettingsWrapBitBool(SkipHeavyGlowEffects);
++	SettingsWrapBitBool(SkipHeavyCloudyEffects);
+ 	SettingsWrapBitBoolEx(DumpReplayUseFrameRange, "DumpReplayUseFrameRange");
+ 	SettingsWrapBitBool(DumpReplaceableTextures);
+ 	SettingsWrapBitBool(DumpReplaceableMipmaps);
+@@ -1077,6 +1080,8 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
+ 	SettingsWrapBitfieldEx(SWExtraThreads, "extrathreads");
+ 	SettingsWrapBitfieldEx(SWExtraThreadsHeight, "extrathreads_height");
+ 	SettingsWrapBitfieldEx(TVShader, "TVShader");
++	SettingsWrapBitfieldEx(HeavyEffectLimit, "HeavyEffectLimit");
++	HeavyEffectLimit = std::clamp(HeavyEffectLimit, 1, 100);
+ 	SettingsWrapBitfieldEx(SkipDrawStart, "UserHacks_SkipDraw_Start");
+ 	SettingsWrapBitfieldEx(SkipDrawEnd, "UserHacks_SkipDraw_End");
+ 	SkipDrawEnd = std::max(SkipDrawStart, SkipDrawEnd);

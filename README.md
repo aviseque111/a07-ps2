@@ -1,0 +1,20 @@
+# a07-ps2
+
+Changes for a PS2 emulator tailored to a Mali Android phone, built on PCSX2.
+
+## patches/0001-heavy-effect-switches.patch
+
+Adds switches, off by default, which leave out heavy see-through effects:
+`SkipHeavyGlowEffects`, `SkipHeavyCloudyEffects` and `HeavyEffectLimit` (default 4).
+
+Tested only with a replay tool on a computer, on Metal Gear Solid 3 Subsistence
+captures. Not tested on a phone. Skipping can noticeably change a scene.
+
+It applies to PCSX2 commit `51e3036bdb7cad7ae7e25ad8caa438b06f538c4e`:
+
+    git clone https://github.com/PCSX2/pcsx2
+    cd pcsx2
+    git checkout 51e3036bdb7cad7ae7e25ad8caa438b06f538c4e
+    git apply /path/to/0001-heavy-effect-switches.patch
+
+Licence: GPL-3.0+, the same as PCSX2. Written with Claude.
