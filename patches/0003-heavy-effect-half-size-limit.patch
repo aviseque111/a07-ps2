@@ -1,0 +1,20 @@
+diff --git a/pcsx2/GS/Renderers/HW/GSHeavyEffects.h b/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
+index 725b8af..f746047 100644
+--- a/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
++++ b/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
+@@ -30,10 +30,11 @@ public:
+ 	/// The unit of the limit setting: one full 640x448 picture at the console's own resolution.
+ 	static constexpr float PIXELS_PER_SCREEN = 640.0f * 448.0f;
+ 
+-	/// Smallest single draw worth drawing at half size. Preparing and laying back the small layer costs
+-	/// about one picture of the drawn area, so small pieces would end up slower.
+-	/// Needs proper testing on the phone.
+-	static constexpr float MIN_HALF_SIZE_SCREENS = 2.0f;
++	/// Smallest single draw worth drawing at half size. Preparing and laying back the small layer has a cost
++	/// for every draw, so small pieces end up no faster, or slower. Measured on a Mali-G57 with the malisx2
++	/// 0.6.1 driver at native resolution: fire broke even at about 0.6 screens, so 1 leaves a margin.
++	/// Needs proper testing with other games and phones.
++	static constexpr float MIN_HALF_SIZE_SCREENS = 1.0f;
+ 
+ 	/// How many fields a group still counts as heavy after it was last heavy. Games which draw a picture every
+ 	/// second or third field would otherwise show the effect again and again.

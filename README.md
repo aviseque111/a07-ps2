@@ -30,3 +30,24 @@ Tested only with a replay tool on a computer. Speed on a phone is not measured.
 
     git apply /path/to/0001-heavy-effect-switches.patch
     git apply /path/to/0002-heavy-effect-half-size.patch
+
+## patches/0003-heavy-effect-half-size-limit.patch
+
+Apply after 0002. Half size now applies to single draws of one screenful or
+more (before: two).
+
+First phone timing, on a Mali-G57 with the malisx2 0.6.1 driver at native
+resolution. A test program redrew one effect from Metal Gear Solid 3
+Subsistence, and these are milliseconds for each redraw:
+
+| Effect | Normal | Half size | Skip |
+|--------|--------|-----------|------|
+| Fire   | 19.2   | 7.0       | 0.4  |
+| Fog    | 8.4    | 2.9       | 0.4  |
+
+The 0.4 in the Skip column is the test's own work, included in every number.
+This is not game speed. Half size broke even at about 0.6 screenfuls of fire.
+
+    git apply /path/to/0001-heavy-effect-switches.patch
+    git apply /path/to/0002-heavy-effect-half-size.patch
+    git apply /path/to/0003-heavy-effect-half-size-limit.patch
