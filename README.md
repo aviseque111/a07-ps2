@@ -51,3 +51,29 @@ This is not game speed. Half size broke even at about 0.6 screenfuls of fire.
     git apply /path/to/0001-heavy-effect-switches.patch
     git apply /path/to/0002-heavy-effect-half-size.patch
     git apply /path/to/0003-heavy-effect-half-size-limit.patch
+
+## patches/0004-keep-textures-after-submit.patch
+
+Apply after 0003. Fixes a fault which was already in PCSX2's Vulkan renderer:
+if an upload buffer filled up part way through a draw, that draw went ahead
+without its textures. Found by testing on a computer. How often games hit it is
+not known.
+
+## patches/0005-heavy-effect-shared-layer.patch
+
+Apply after 0004. Heavy draws which follow one another now share one half-size
+layer, so an effect made of many small pieces can gain from Half size too.
+
+Tested only with a replay tool on a computer. With fire cut into 64 pieces, the
+frame needed 154 rendering passes with a shared layer and 910 with a layer for
+each piece, and the picture was identical to the uncut one. The phone test
+program, which imitates this, had measured such fire at 20.4 ms with a layer
+each and 7.1 ms with a shared one (19.5 ms at full size). The emulator's own
+version has not been timed on a phone. In the captured Metal Gear Solid 3
+scenes each effect is already one draw, so no change is expected there.
+
+    git apply /path/to/0001-heavy-effect-switches.patch
+    git apply /path/to/0002-heavy-effect-half-size.patch
+    git apply /path/to/0003-heavy-effect-half-size-limit.patch
+    git apply /path/to/0004-keep-textures-after-submit.patch
+    git apply /path/to/0005-heavy-effect-shared-layer.patch

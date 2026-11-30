@@ -1,0 +1,459 @@
+diff --git a/bin/resources/shaders/vulkan/halfsize.glsl b/bin/resources/shaders/vulkan/halfsize.glsl
+index 197f231..0271aec 100644
+--- a/bin/resources/shaders/vulkan/halfsize.glsl
++++ b/bin/resources/shaders/vulkan/halfsize.glsl
+@@ -5,6 +5,19 @@
+ 
+ #ifdef VERTEX_SHADER
+ 
++#ifdef vs_half_combine
++
++// One triangle covering the whole target, made without a vertex buffer. The scissor rectangle limits it.
++layout(location = 0) out vec2 v_tex;
++
++void vs_half_combine()
++{
++	v_tex = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
++	gl_Position = vec4(v_tex * 2.0f - 1.0f, 0.5f, 1.0f);
++}
++
++#else
++
+ layout(location = 0) in vec4 a_pos;
+ layout(location = 1) in vec2 a_tex;
+ 
+@@ -18,6 +31,8 @@ void main()
+ 
+ #endif
+ 
++#endif
++
+ #ifdef FRAGMENT_SHADER
+ 
+ layout(location = 0) in vec2 v_tex;
+diff --git a/pcsx2/GS/Renderers/Common/GSDevice.h b/pcsx2/GS/Renderers/Common/GSDevice.h
+index 644d57f..3151dbc 100644
+--- a/pcsx2/GS/Renderers/Common/GSDevice.h
++++ b/pcsx2/GS/Renderers/Common/GSDevice.h
+@@ -1728,9 +1728,12 @@ public:
+ 
+ 	virtual void RenderHW(GSHWDrawConfig& config) = 0;
+ 
+-	/// Draws a blended effect into a layer of half the width and height, then lays that over the target.
+-	/// Returns false, having drawn nothing, if the renderer or this kind of draw is not supported.
+-	virtual bool RenderHWHalfSize(const GSHWDrawConfig& config) { return false; }
++	/// Draws a blended effect into a layer of half the width and height, which is laid over the target before
++	/// anything else happens. Draws which follow one another and match share one layer. With open_new false,
++	/// only a layer which is already open is used.
++	/// Returns false, having drawn nothing, if there is no layer to use, or the renderer or this kind of draw is
++	/// not supported.
++	virtual bool RenderHWHalfSize(const GSHWDrawConfig& config, bool open_new) { return false; }
+ 
+ 	virtual void ClearSamplerCache() = 0;
+ 
+diff --git a/pcsx2/GS/Renderers/HW/GSHeavyEffects.h b/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
+index f746047..89403fa 100644
+--- a/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
++++ b/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
+@@ -30,10 +30,10 @@ public:
+ 	/// The unit of the limit setting: one full 640x448 picture at the console's own resolution.
+ 	static constexpr float PIXELS_PER_SCREEN = 640.0f * 448.0f;
+ 
+-	/// Smallest single draw worth drawing at half size. Preparing and laying back the small layer has a cost
+-	/// for every draw, so small pieces end up no faster, or slower. Measured on a Mali-G57 with the malisx2
+-	/// 0.6.1 driver at native resolution: fire broke even at about 0.6 screens, so 1 leaves a margin.
+-	/// Needs proper testing with other games and phones.
++	/// Least amount of effect worth opening a half-size layer for: one draw, or several in a row. Preparing and
++	/// laying back the layer has a cost each time, so opening one for less is no faster, or slower. Measured on a
++	/// Mali-G57 with the malisx2 0.6.1 driver at native resolution: fire broke even at about 0.6 screens, so 1
++	/// leaves a margin. Needs proper testing with other games and phones.
+ 	static constexpr float MIN_HALF_SIZE_SCREENS = 1.0f;
+ 
+ 	/// How many fields a group still counts as heavy after it was last heavy. Games which draw a picture every
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+index eb7abae..74f5d57 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+@@ -9482,6 +9482,28 @@ bool GSRendererHW::CanChangeDraw(const GSTextureCache::Target* rt, const GSTextu
+ 		   m_conf.destination_alpha == GSHWDrawConfig::DestinationAlphaMode::Off;
+ }
+ 
++// Draws the finished draw into a half-size layer, if that is worth doing.
++bool GSRendererHW::DrawAtHalfSize(float screens)
++{
++	// Joining a layer which is already open costs next to nothing, however small the draw.
++	if (g_gs_device->RenderHWHalfSize(m_conf, false))
++		return true;
++
++	// Opening one costs about the same for any draw. Wait until there is enough in this draw, or in a run of
++	// draws into the same picture, of which this one is probably not the last.
++	if (s_n - m_half_waiting_draw > 1 || m_conf.rt != m_half_waiting_rt)
++		m_half_waiting_screens = 0.0f;
++	m_half_waiting_screens += screens;
++	m_half_waiting_draw = s_n;
++	m_half_waiting_rt = m_conf.rt;
++
++	if (m_half_waiting_screens < GSHeavyEffects::MIN_HALF_SIZE_SCREENS || !g_gs_device->RenderHWHalfSize(m_conf, true))
++		return false;
++
++	m_half_waiting_screens = 0.0f;
++	return true;
++}
++
+ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Target* ds, GSTextureCache::Source* tex, const TextureMinMaxResult& tmm)
+ {
+ #ifdef ENABLE_OGL_DEBUG
+@@ -9766,8 +9788,7 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
+ 		DevCon.WriteLn("HW: Leaving out draw %lld (%s, %.2f screens)", s_n,
+ 			(heavy_kind == GSHeavyEffects::Kind::Glow) ? "glow" : "cloudy", heavy_screens);
+ 	}
+-	else if (heavy_mode == GSHeavyEffectMode::HalfSize && heavy_screens >= GSHeavyEffects::MIN_HALF_SIZE_SCREENS &&
+-			 g_gs_device->RenderHWHalfSize(m_conf))
++	else if (heavy_mode == GSHeavyEffectMode::HalfSize && DrawAtHalfSize(heavy_screens))
+ 	{
+ 		DevCon.WriteLn("HW: Drew draw %lld at half size (%s, %.2f screens)", s_n,
+ 			(heavy_kind == GSHeavyEffects::Kind::Glow) ? "glow" : "cloudy", heavy_screens);
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.h b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+index c9716fa..752bed0 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.h
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+@@ -216,6 +216,7 @@ private:
+ 	void DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Target* ds, GSTextureCache::Source* tex, const TextureMinMaxResult& tmm);
+ 	GSHeavyEffects::Kind HeavyEffectCandidate(const GSTextureCache::Target* ds) const;
+ 	bool CanChangeDraw(const GSTextureCache::Target* rt, const GSTextureCache::Source* tex) const;
++	bool DrawAtHalfSize(float screens);
+ 
+ 	void ResetStates();
+ 	void HandleFlatShadedVertices();
+@@ -343,6 +344,10 @@ private:
+ 
+ 	GSHWDrawConfig m_conf = {};
+ 	GSHeavyEffects m_heavy_effects;
++	// Heavy draws in a row which were drawn normally, being too little to open a half-size layer for.
++	float m_half_waiting_screens = 0.0f;
++	u64 m_half_waiting_draw = 0;
++	const GSTexture* m_half_waiting_rt = nullptr;
+ 	HWCachedCtx m_cached_ctx;
+ 
+ 	// software sprite renderer state
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index ec4a372..641f706 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -2349,6 +2349,9 @@ void GSDeviceVK::Destroy()
+ {
+ 	std::unique_lock lock(s_instance_mutex);
+ 
++	// Ends an open half-size layer's pass while its pictures still exist.
++	EndRenderPass();
++
+ 	GSDevice::Destroy();
+ 
+ 	EndRenderPass();
+@@ -5434,6 +5437,9 @@ void GSDeviceVK::ExecuteCommandBufferAndRestartRenderPass(bool wait_for_completi
+ 	const std::array<GSTextureVK*, NUM_TFX_TEXTURES> tfx_textures = m_tfx_textures;
+ 	const GSTextureVK* const utility_texture = m_utility_texture;
+ 
++	// Submitting changes no picture, so an open half-size layer carries on in the next command buffer.
++	const bool half_hold = std::exchange(m_half_batch.hold, true);
++
+ 	EndRenderPass();
+ 	ExecuteCommandBuffer(GetWaitType(wait_for_completion, GSConfig.HWSpinCPUForReadbacks));
+ 
+@@ -5450,6 +5456,8 @@ void GSDeviceVK::ExecuteCommandBufferAndRestartRenderPass(bool wait_for_completi
+ 		// restart render pass
+ 		BeginRenderPass(GetRenderPassForRestarting(render_pass), render_pass_area);
+ 	}
++
++	m_half_batch.hold = half_hold;
+ }
+ 
+ void GSDeviceVK::ExecuteCommandBufferAndRestartPresent(bool wait_for_completion, const char* reason, ...)
+@@ -5715,6 +5723,10 @@ void GSDeviceVK::SetUtilityPushConstants(const void* data, u32 size)
+ 
+ void GSDeviceVK::UnbindTexture(GSTextureVK* tex)
+ {
++	// An open half-size layer still has to be laid on its picture, so do that while the picture exists.
++	if (m_half_batch.rt && (tex == m_half_batch.rt || tex == m_half_batch.ds))
++		EndRenderPass();
++
+ 	for (u32 i = 0; i < NUM_TFX_TEXTURES; i++)
+ 	{
+ 		if (m_tfx_textures[i] == tex)
+@@ -5830,6 +5842,10 @@ void GSDeviceVK::EndRenderPass()
+ 	g_perfmon.Put(GSPerfMon::RenderPasses, 1);
+ 
+ 	vkCmdEndRenderPass(GetCurrentCommandBuffer());
++
++	// Something else is about to happen, so an open half-size layer has to be on the picture first.
++	if (m_half_batch.rt && !m_half_batch.hold)
++		CloseHalfSizeBatch();
+ }
+ 
+ void GSDeviceVK::EndPresentRenderPass()
+@@ -6769,7 +6785,8 @@ VkPipeline GSDeviceVK::GetHalfSizePipeline(const char* entry_point, HalfSizeBlen
+ 		m_half_size_source = std::move(*source);
+ 	}
+ 
+-	VkShaderModule vs = GetUtilityVertexShader(m_half_size_source);
++	// The combine pass draws without a vertex buffer: it can run at a moment when none may be uploaded.
++	VkShaderModule vs = GetUtilityVertexShader(m_half_size_source, depth ? nullptr : "vs_half_combine");
+ 	VkShaderModule ps = GetUtilityFragmentShader(m_half_size_source, entry_point); // also defines entry_point
+ 	ScopedGuard guard([this, &vs, &ps]() {
+ 		if (vs != VK_NULL_HANDLE)
+@@ -6790,13 +6807,14 @@ VkPipeline GSDeviceVK::GetHalfSizePipeline(const char* entry_point, HalfSizeBlen
+ 
+ 	Vulkan::GraphicsPipelineBuilder gpb;
+ 	SetPipelineProvokingVertex(m_features, gpb);
+-	AddUtilityVertexAttributes(gpb);
++	if (depth)
++		AddUtilityVertexAttributes(gpb);
+ 	gpb.SetPipelineLayout(m_utility_pipeline_layout);
+ 	gpb.SetDynamicViewportAndScissorState();
+ 	gpb.AddDynamicState(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
+ 	gpb.AddDynamicState(VK_DYNAMIC_STATE_LINE_WIDTH);
+ 	gpb.SetNoCullRasterizationState();
+-	gpb.SetPrimitiveTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
++	gpb.SetPrimitiveTopology(depth ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+ 	gpb.SetVertexShader(vs);
+ 	gpb.SetFragmentShader(ps);
+ 	gpb.SetRenderPass(rp, 0);
+@@ -6828,6 +6846,7 @@ bool GSDeviceVK::CanDrawAtHalfSize(const GSHWDrawConfig& config, HalfSizeBlend*
+ {
+ 	if (!config.rt || !config.ds || config.rt->GetSize() != config.ds->GetSize() ||
+ 		config.rt->GetFormat() != GSTexture::Format::Color || config.tex == config.rt || config.tex == config.ds ||
++		config.pal == config.rt || config.pal == config.ds ||
+ 		config.topology != GSHWDrawConfig::Topology::Triangle)
+ 	{
+ 		return false;
+@@ -6873,7 +6892,102 @@ bool GSDeviceVK::CanDrawAtHalfSize(const GSHWDrawConfig& config, HalfSizeBlend*
+ 	return true;
+ }
+ 
+-bool GSDeviceVK::RenderHWHalfSize(const GSHWDrawConfig& config)
++// Makes an empty half-size layer for a picture, and the small depth buffer its draws are tested against.
++bool GSDeviceVK::OpenHalfSizeBatch(
++	GSTextureVK* rt, GSTextureVK* ds, VkPipeline depth_pipeline, VkPipeline combine_pipeline)
++{
++	// Both pictures must hold their real contents before they are used.
++	rt->CommitClear();
++	ds->CommitClear();
++	if (rt->GetState() != GSTexture::State::Dirty || ds->GetState() != GSTexture::State::Dirty)
++		return false;
++
++	const GSVector2i full = rt->GetSize();
++	const GSVector2i half((full.x + 1) / 2, (full.y + 1) / 2);
++
++	GSTextureVK* layer = static_cast<GSTextureVK*>(CreateRenderTarget(half, GSTexture::Format::ColorClip, false));
++	GSTextureVK* depth = static_cast<GSTextureVK*>(CreateDepthStencil(half, false));
++	if (!layer || !depth)
++	{
++		if (layer)
++			Recycle(layer);
++		if (depth)
++			Recycle(depth);
++		return false;
++	}
++
++	// The small copy covers the whole depth buffer, as later draws may reach anywhere.
++	DoStretchRect(ds, GSVector4(0.0f, 0.0f, 1.0f, 1.0f), depth, GSVector4(GSVector4i::loadh(half)), depth_pipeline,
++		Nearest, true);
++	EndRenderPass();
++
++	// Left like this, the picture cannot be used as a source without first ending the layer's render pass.
++	rt->TransitionToLayout(GSTextureVK::Layout::ColorAttachment);
++
++	// The layer starts black, with all of the picture behind still visible (alpha one).
++	ClearRenderTarget(layer, 0xFF000000u);
++
++	m_half_batch = {rt, ds, layer, depth, combine_pipeline, GSVector4i::zero(), false};
++	return true;
++}
++
++// Lays the open layer over its picture. Called when the layer's render pass has just ended, possibly in the
++// middle of setting up something else, so it records its own commands and leaves the cached bindings alone.
++void GSDeviceVK::CloseHalfSizeBatch()
++{
++	const HalfSizeBatch batch = std::exchange(m_half_batch, {});
++
++	// A layer which still waits for its clear was never drawn to.
++	if (batch.layer->GetState() == GSTexture::State::Dirty && !batch.area.rempty())
++	{
++		batch.layer->TransitionToLayout(GSTextureVK::Layout::ShaderReadOnly);
++		batch.layer->SetUseFenceCounter(GetCurrentFenceCounter());
++		batch.rt->TransitionToLayout(GSTextureVK::Layout::ColorAttachment);
++
++		// The picture's state is not touched: a clear asked for since the layer was opened still happens later.
++		const VkFramebuffer fb = batch.rt->GetFramebuffer(false);
++		if (fb != VK_NULL_HANDLE)
++		{
++			const VkCommandBuffer cmdbuf = GetCurrentCommandBuffer();
++			const u32 width = static_cast<u32>(batch.rt->GetWidth());
++			const u32 height = static_cast<u32>(batch.rt->GetHeight());
++
++			VkRenderPassBeginInfo begin_info = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
++			begin_info.renderPass = m_utility_color_render_pass_load;
++			begin_info.framebuffer = fb;
++			begin_info.renderArea.extent = {width, height};
++			vkCmdBeginRenderPass(cmdbuf, &begin_info, VK_SUBPASS_CONTENTS_INLINE);
++			vkCmdBindPipeline(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, batch.combine);
++
++			Vulkan::DescriptorSetUpdateBuilder dsub;
++			dsub.AddCombinedImageSamplerDescriptorWrite(
++				VK_NULL_HANDLE, 0, batch.layer->GetView(), m_linear_sampler, batch.layer->GetVkLayout());
++			dsub.PushUpdate(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, m_utility_pipeline_layout, 0, false);
++
++			const VkViewport viewport = {0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
++			vkCmdSetViewport(cmdbuf, 0, 1, &viewport);
++			const VkRect2D scissor = {{batch.area.x, batch.area.y},
++				{static_cast<u32>(batch.area.width()), static_cast<u32>(batch.area.height())}};
++			vkCmdSetScissor(cmdbuf, 0, 1, &scissor);
++
++			vkCmdDraw(cmdbuf, 3, 1, 0, 0);
++			vkCmdEndRenderPass(cmdbuf);
++
++			m_command_buffer_render_passes++;
++			g_perfmon.Put(GSPerfMon::RenderPasses, 1);
++			g_perfmon.Put(GSPerfMon::TextureCopies, 1);
++
++			// Everything bound above has to be bound again by whoever draws next.
++			m_current_pipeline_layout = PipelineLayout::Undefined;
++			m_dirty_flags |= DIRTY_BASE_STATE | DIRTY_FLAG_UTILITY_TEXTURE;
++		}
++	}
++
++	Recycle(batch.layer);
++	Recycle(batch.depth);
++}
++
++bool GSDeviceVK::RenderHWHalfSize(const GSHWDrawConfig& config, bool open_new)
+ {
+ 	HalfSizeBlend blend;
+ 	if (m_half_size_failed || !CanDrawAtHalfSize(config, &blend))
+@@ -6891,11 +7005,28 @@ bool GSDeviceVK::RenderHWHalfSize(const GSHWDrawConfig& config)
+ 
+ 	const GSVector2i full = config.rt->GetSize();
+ 	const GSVector2i half((full.x + 1) / 2, (full.y + 1) / 2);
+-	const GSVector4i full_rect = GSVector4i::loadh(full);
+-	const GSVector4i area = config.drawarea.rintersect(full_rect);
++	const GSVector4i area = config.drawarea.rintersect(GSVector4i::loadh(full));
+ 	if (area.rempty())
+ 		return false;
+ 
++	// The open layer can take this draw if it would be laid back in the same way, and neither picture has been
++	// cleared or discarded since it was opened. Any other change to them would have closed it.
++	const bool join = m_half_batch.rt == config.rt && m_half_batch.ds == config.ds &&
++	                  m_half_batch.combine == combine_pipeline && config.rt->GetState() == GSTexture::State::Dirty &&
++	                  config.ds->GetState() == GSTexture::State::Dirty;
++	if (!join)
++	{
++		if (!open_new)
++			return false;
++
++		EndRenderPass(); // closes a layer which does not match
++		if (!OpenHalfSizeBatch(static_cast<GSTextureVK*>(config.rt), static_cast<GSTextureVK*>(config.ds),
++				depth_pipeline, combine_pipeline))
++		{
++			return false;
++		}
++	}
++
+ 	// The small-picture rectangle covering a rectangle of the full picture.
+ 	const auto shrink = [&](const GSVector4i& r) {
+ 		return GSVector4i(r.x * half.x / full.x, r.y * half.y / full.y,
+@@ -6903,30 +7034,11 @@ bool GSDeviceVK::RenderHWHalfSize(const GSHWDrawConfig& config)
+ 		    .rintersect(GSVector4i::loadh(half));
+ 	};
+ 
+-	GSTextureVK* layer = static_cast<GSTextureVK*>(CreateRenderTarget(half, GSTexture::Format::ColorClip, false));
+-	GSTextureVK* depth = static_cast<GSTextureVK*>(CreateDepthStencil(half, false));
+-	if (!layer || !depth)
+-	{
+-		if (layer)
+-			Recycle(layer);
+-		if (depth)
+-			Recycle(depth);
+-		return false;
+-	}
+-
+ 	GL_PUSH("VK: Half size effect {%d,%d %dx%d}", area.x, area.y, area.width(), area.height());
+ 
+-	// 1. A small copy of the depth buffer, a little wider than the area so that every tested pixel is filled.
+-	const GSVector4i depth_area = shrink(area + GSVector4i(-2, -2, 2, 2));
+-	const GSVector4 depth_dst(depth_area);
+-	DoStretchRect(static_cast<GSTextureVK*>(config.ds), depth_dst / GSVector4(half).xyxy(), depth, depth_dst,
+-		depth_pipeline, Nearest, false);
+-
+-	// 2. The effect on its own. It starts black, with all of the picture behind still visible (alpha one).
+-	ClearRenderTarget(layer, 0xFF000000u);
+ 	GSHWDrawConfig draw = config;
+-	draw.rt = layer;
+-	draw.ds = depth;
++	draw.rt = m_half_batch.layer;
++	draw.ds = m_half_batch.depth;
+ 	draw.scissor = shrink(config.scissor);
+ 	draw.drawarea = shrink(area);
+ 	draw.colormask.wrgba = 0xf;
+@@ -6934,16 +7046,18 @@ bool GSDeviceVK::RenderHWHalfSize(const GSHWDrawConfig& config)
+ 		draw.blend.op = OP_ADD; // gather what will be taken away
+ 	draw.blend.src_factor_alpha = CONST_ZERO;
+ 	draw.blend.dst_factor_alpha = (blend == HalfSizeBlend::Mix) ? draw.blend.dst_factor : static_cast<u8>(CONST_ONE);
++
++	m_half_batch.area = m_half_batch.area.rempty() ? area : m_half_batch.area.runion(area);
++
++	// Binding the draw's textures may end the render pass, which changes neither picture.
++	m_half_batch.hold = true;
+ 	RenderHW(draw);
++	m_half_batch.hold = false;
+ 
+-	// 3. Lay it over the full-size picture.
+-	const GSVector4 dst(area);
+-	DoStretchRect(layer, dst / GSVector4(full).xyxy(), static_cast<GSTextureVK*>(config.rt), dst,
+-		combine_pipeline, Biln, false);
++	// It is the end of a render pass which brings us back to lay the layer down. Do it now if there is none.
++	if (!InRenderPass())
++		CloseHalfSizeBatch();
+ 
+-	Recycle(layer);
+-	Recycle(depth);
+-	GL_POP();
+ 	return true;
+ }
+ 
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+index 07eb1bd..f6938be 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+@@ -489,6 +489,20 @@ private:
+ 	bool m_half_size_failed = false;
+ 	VkPipeline m_half_depth_pipeline = VK_NULL_HANDLE;
+ 	std::array<std::array<VkPipeline, 8>, static_cast<u32>(HalfSizeBlend::Count)> m_half_combine_pipelines = {}; // [blend][rgb mask]
++
++	/// An open half-size layer. While it is open, the render pass in progress is the one drawing into it, so
++	/// whatever else is to be recorded has to end that pass first, and that is when the layer is laid back.
++	struct HalfSizeBatch
++	{
++		GSTextureVK* rt = nullptr; ///< The picture the layer belongs to. Null while no layer is open.
++		GSTextureVK* ds = nullptr; ///< The depth buffer its small copy was made from.
++		GSTextureVK* layer = nullptr;
++		GSTextureVK* depth = nullptr;
++		VkPipeline combine = VK_NULL_HANDLE; ///< Fixes how, and into which colour channels, it is laid back.
++		GSVector4i area = GSVector4i::zero(); ///< The part of the picture drawn to so far.
++		bool hold = false; ///< Stay open although the render pass ends, as it is about to start again.
++	};
++	HalfSizeBatch m_half_batch;
+ 	VkPipeline m_imgui_pipeline = VK_NULL_HANDLE;
+ 
+ 	GSHWDrawConfig::VSConstantBuffer m_vs_cb_cache;
+@@ -657,8 +671,10 @@ public:
+ 
+ 	void ExternalFeedbackBarrier(GSTextureVK* tex);
+ 	void RenderHW(GSHWDrawConfig& config) override;
+-	bool RenderHWHalfSize(const GSHWDrawConfig& config) override;
++	bool RenderHWHalfSize(const GSHWDrawConfig& config, bool open_new) override;
+ 	bool CanDrawAtHalfSize(const GSHWDrawConfig& config, HalfSizeBlend* blend) const;
++	bool OpenHalfSizeBatch(GSTextureVK* rt, GSTextureVK* ds, VkPipeline depth_pipeline, VkPipeline combine_pipeline);
++	void CloseHalfSizeBatch();
+ 	VkPipeline GetHalfSizePipeline(const char* entry_point, HalfSizeBlend blend, u32 rgb_mask);
+ 	void UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelector& pipe);
+ 	void UploadHWDrawVerticesAndIndices(GSHWDrawConfig& config);

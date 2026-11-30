@@ -1,0 +1,22 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index 0263909..ec4a372 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -5431,10 +5431,17 @@ void GSDeviceVK::ExecuteCommandBufferAndRestartRenderPass(bool wait_for_completi
+ 	const GSVector4i render_pass_area = m_current_render_pass_area;
+ 	const GSVector4i scissor = m_scissor;
+ 	FramebufferInfo current_framebuffer = m_current_framebuffer;
++	const std::array<GSTextureVK*, NUM_TFX_TEXTURES> tfx_textures = m_tfx_textures;
++	const GSTextureVK* const utility_texture = m_utility_texture;
+ 
+ 	EndRenderPass();
+ 	ExecuteCommandBuffer(GetWaitType(wait_for_completion, GSConfig.HWSpinCPUForReadbacks));
+ 
++	// This may happen part way through setting up a draw, and submitting forgets the textures it has bound.
++	// Everything is marked dirty at this point, so putting them back binds them again. Needs proper testing.
++	m_tfx_textures = tfx_textures;
++	m_utility_texture = utility_texture;
++
+ 	if (render_pass != VK_NULL_HANDLE)
+ 	{
+ 		// rebind framebuffer
