@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 03:41:03 +0600
+Subject: [PATCH 2/3] Android: menu rows for the heavy see-through effect
+ switches
+
+Fire/glow and smoke/fog each get Normal, Half size or Remove, plus the amount of painting at which an effect
+counts as heavy. Saved globally and per game like other graphics settings, and offered in the in-game menu.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01B2oSmH8J37VfuAUHDyui4h
+---
+ .../main/java/com/armsx2/config/Settings.kt   | 26 ++++++++++++++
+ .../app/src/main/java/com/armsx2/i18n/I18n.kt | 10 ++++++
+ .../ui/emulation/EmulationMenuScreen.kt       | 23 +++++++++++++
+ .../com/armsx2/ui/settings/RendererTab.kt     | 34 +++++++++++++++++++
+ .../ui/settingshub/SettingsResetFields.kt     |  1 +
+ .../ui/settingshub/SettingsSearchIndex.kt     |  3 ++
+ 6 files changed, 97 insertions(+)
+
+diff --git a/platforms/android/app/src/main/java/com/armsx2/config/Settings.kt b/platforms/android/app/src/main/java/com/armsx2/config/Settings.kt
+index cd5f238..c3283d2 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/config/Settings.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/config/Settings.kt
+@@ -857,6 +857,14 @@ data class GraphicsSettings(
+      *  appended, never renumbered. An older TextureUpscaleMode key had different values; it and
+      *  the stored JSON field of that name are neither read nor written. */
+     val textureUpscale: Int = 0,
++    /** EmuCore/GS/HeavyGlowEffects — GSHeavyEffectMode: 0 Normal / 1 Half size / 2 Skip. What to do with
++     *  piles of see-through draws which only brighten the picture (fire, explosions, glows). */
++    val heavyGlowEffects: Int = 0,
++    /** EmuCore/GS/HeavyCloudyEffects — the same for the other see-through draws (smoke, fog, dust). */
++    val heavyCloudyEffects: Int = 0,
++    /** EmuCore/GS/HeavyEffectLimit — full pictures one group of see-through draws has to cover in a field
++     *  before the two switches touch it, 1..100. */
++    val heavyEffectLimit: Int = 4,
+     /** EmuCore/GS/DumpReplaceableTextures. */
+     val dumpReplaceableTextures: Boolean = false,
+     /** EmuCore/GS/OsdShowTextureReplacements. */
+@@ -1658,6 +1666,9 @@ data class Settings(
+                 loadTextureReplacementsAsync = boolAt("EmuCore/GS/LoadTextureReplacementsAsync") ?: this.graphics.loadTextureReplacementsAsync,
+                 precacheTextureReplacements = boolAt("EmuCore/GS/PrecacheTextureReplacements") ?: this.graphics.precacheTextureReplacements,
+                 textureUpscale = intAt("EmuCore/GS/TextureUpscale") ?: this.graphics.textureUpscale,
++                heavyGlowEffects = intAt("EmuCore/GS/HeavyGlowEffects") ?: this.graphics.heavyGlowEffects,
++                heavyCloudyEffects = intAt("EmuCore/GS/HeavyCloudyEffects") ?: this.graphics.heavyCloudyEffects,
++                heavyEffectLimit = intAt("EmuCore/GS/HeavyEffectLimit") ?: this.graphics.heavyEffectLimit,
+                 dumpReplaceableTextures = boolAt("EmuCore/GS/DumpReplaceableTextures") ?: this.graphics.dumpReplaceableTextures,
+                 osdShowTextureReplacements = boolAt("EmuCore/GS/OsdShowTextureReplacements") ?: this.graphics.osdShowTextureReplacements,
+             ),
+@@ -1857,6 +1868,9 @@ data class Settings(
+         // Upper bound is the highest GSTextureUpscaleMode value (Raisr4x); it has to move when
+         // the core enum grows, same as Upscaler above.
+         put("EmuCore/GS", "TextureUpscale", "int", graphics.textureUpscale.coerceIn(0, 2).toString())
++        put("EmuCore/GS", "HeavyGlowEffects", "int", graphics.heavyGlowEffects.coerceIn(0, 2).toString())
++        put("EmuCore/GS", "HeavyCloudyEffects", "int", graphics.heavyCloudyEffects.coerceIn(0, 2).toString())
++        put("EmuCore/GS", "HeavyEffectLimit", "int", graphics.heavyEffectLimit.coerceIn(1, 100).toString())
+         put("EmuCore/GS", "DumpReplaceableTextures", "bool", graphics.dumpReplaceableTextures.toString())
+         put("EmuCore/GS", "OsdShowTextureReplacements", "bool", graphics.osdShowTextureReplacements.toString())
+         put("EmuCore/GS", "OsdShowFPS", "bool", osd.osdShowFps.toString())
+@@ -2208,6 +2222,9 @@ data class Settings(
+         put("loadTextureReplacementsAsync", graphics.loadTextureReplacementsAsync)
+         put("precacheTextureReplacements", graphics.precacheTextureReplacements)
+         put("textureUpscale", graphics.textureUpscale)
++        put("heavyGlowEffects", graphics.heavyGlowEffects)
++        put("heavyCloudyEffects", graphics.heavyCloudyEffects)
++        put("heavyEffectLimit", graphics.heavyEffectLimit)
+         put("dumpReplaceableTextures", graphics.dumpReplaceableTextures)
+         put("osdShowTextureReplacements", graphics.osdShowTextureReplacements)
+         put("osdShowFps", osd.osdShowFps)
+@@ -2615,6 +2632,9 @@ data class Settings(
+                     loadTextureReplacementsAsync = json.optBoolean("loadTextureReplacementsAsync", def.graphics.loadTextureReplacementsAsync),
+                     precacheTextureReplacements = json.optBoolean("precacheTextureReplacements", def.graphics.precacheTextureReplacements),
+                     textureUpscale = json.optInt("textureUpscale", def.graphics.textureUpscale),
++                    heavyGlowEffects = json.optInt("heavyGlowEffects", def.graphics.heavyGlowEffects),
++                    heavyCloudyEffects = json.optInt("heavyCloudyEffects", def.graphics.heavyCloudyEffects),
++                    heavyEffectLimit = json.optInt("heavyEffectLimit", def.graphics.heavyEffectLimit),
+                     dumpReplaceableTextures = json.optBoolean("dumpReplaceableTextures", def.graphics.dumpReplaceableTextures),
+                     osdShowTextureReplacements = json.optBoolean("osdShowTextureReplacements", def.graphics.osdShowTextureReplacements),
+                 ),
+@@ -2869,6 +2889,9 @@ data class Settings(
+             if (current.graphics.loadTextureReplacementsAsync != base.graphics.loadTextureReplacementsAsync) j.put("loadTextureReplacementsAsync", current.graphics.loadTextureReplacementsAsync)
+             if (current.graphics.precacheTextureReplacements != base.graphics.precacheTextureReplacements) j.put("precacheTextureReplacements", current.graphics.precacheTextureReplacements)
+             if (current.graphics.textureUpscale != base.graphics.textureUpscale) j.put("textureUpscale", current.graphics.textureUpscale)
++            if (current.graphics.heavyGlowEffects != base.graphics.heavyGlowEffects) j.put("heavyGlowEffects", current.graphics.heavyGlowEffects)
++            if (current.graphics.heavyCloudyEffects != base.graphics.heavyCloudyEffects) j.put("heavyCloudyEffects", current.graphics.heavyCloudyEffects)
++            if (current.graphics.heavyEffectLimit != base.graphics.heavyEffectLimit) j.put("heavyEffectLimit", current.graphics.heavyEffectLimit)
+             if (current.graphics.dumpReplaceableTextures != base.graphics.dumpReplaceableTextures) j.put("dumpReplaceableTextures", current.graphics.dumpReplaceableTextures)
+             if (current.graphics.osdShowTextureReplacements != base.graphics.osdShowTextureReplacements) j.put("osdShowTextureReplacements", current.graphics.osdShowTextureReplacements)
+             if (current.osd.osdShowFps != base.osd.osdShowFps) j.put("osdShowFps", current.osd.osdShowFps)
+@@ -3222,6 +3245,9 @@ data class Settings(
+                 loadTextureReplacementsAsync = if (overrides.has("loadTextureReplacementsAsync")) overrides.getBoolean("loadTextureReplacementsAsync") else base.graphics.loadTextureReplacementsAsync,
+                 precacheTextureReplacements = if (overrides.has("precacheTextureReplacements")) overrides.getBoolean("precacheTextureReplacements") else base.graphics.precacheTextureReplacements,
+                 textureUpscale = if (overrides.has("textureUpscale")) overrides.getInt("textureUpscale") else base.graphics.textureUpscale,
++                heavyGlowEffects = if (overrides.has("heavyGlowEffects")) overrides.getInt("heavyGlowEffects") else base.graphics.heavyGlowEffects,
++                heavyCloudyEffects = if (overrides.has("heavyCloudyEffects")) overrides.getInt("heavyCloudyEffects") else base.graphics.heavyCloudyEffects,
++                heavyEffectLimit = if (overrides.has("heavyEffectLimit")) overrides.getInt("heavyEffectLimit") else base.graphics.heavyEffectLimit,
+                 dumpReplaceableTextures = if (overrides.has("dumpReplaceableTextures")) overrides.getBoolean("dumpReplaceableTextures") else base.graphics.dumpReplaceableTextures,
+                 osdShowTextureReplacements = if (overrides.has("osdShowTextureReplacements")) overrides.getBoolean("osdShowTextureReplacements") else base.graphics.osdShowTextureReplacements,
+             ),
+diff --git a/platforms/android/app/src/main/java/com/armsx2/i18n/I18n.kt b/platforms/android/app/src/main/java/com/armsx2/i18n/I18n.kt
+index 2de4796..368a8ce 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/i18n/I18n.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/i18n/I18n.kt
+@@ -1796,6 +1796,7 @@ private val BASE_EN: Map<String, String> = mapOf(
+     "renderer.section.blendingAdvanced" to "Blending & Advanced",
+     "renderer.section.displayEffects" to "Display Effects",
+     "renderer.section.displayResolution" to "Display & Resolution",
++    "renderer.section.heavyEffects" to "Fire, Smoke & Fog (Lag Fix)",
+     "textures.online.title" to "Download texture packs",
+     "textures.online.subtitle" to "Community packs. Installs to the pack's own game; no need to launch it first.",
+     "textures.online.loading" to "Loading catalog\u2026",
+@@ -1915,6 +1916,15 @@ private val BASE_EN: Map<String, String> = mapOf(
+     "renderer.shaderPack.presets" to "presets",
+     "renderer.shaderPack.starting" to "Starting…",
+     "renderer.shaderPack.indexing" to "Indexing presets…",
++    "renderer.heavy.half" to "Half size",
++    "renderer.heavy.normal" to "Normal",
++    "renderer.heavy.skip" to "Remove",
++    "renderer.heavyCloudy.description" to "Smoke, fog and dust: thick piles of see-through layers. Half size draws them with far fewer pixels; Remove does not draw them at all. Small amounts are always drawn normally. Half size needs Vulkan.",
++    "renderer.heavyCloudy.label" to "Smoke, fog and dust",
++    "renderer.heavyGlow.description" to "Fire, explosions and glows: thick piles of see-through layers that brighten the picture. Half size draws them with far fewer pixels; Remove does not draw them at all. Small amounts are always drawn normally. Half size needs Vulkan.",
++    "renderer.heavyGlow.label" to "Fire, explosions and glows",
++    "renderer.heavyLimit.description" to "How many screens full one effect has to paint in a frame before the two switches above change it. Lower catches more effects, higher only the heaviest. 4 is the normal value.",
++    "renderer.heavyLimit.label" to "Heavy effect starts at",
+     "renderer.textureFiltering.description" to "Controls texture smoothing. PS2 is safest; Forced can soften or brighten some games.",
+     "renderer.textureFiltering.label" to "Texture Filtering",
+     "renderer.texturePackOsd.description" to "Shows texture replacement status messages in-game.",
+diff --git a/platforms/android/app/src/main/java/com/armsx2/ui/emulation/EmulationMenuScreen.kt b/platforms/android/app/src/main/java/com/armsx2/ui/emulation/EmulationMenuScreen.kt
+index 35a58c2..ec9ece4 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/ui/emulation/EmulationMenuScreen.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/ui/emulation/EmulationMenuScreen.kt
+@@ -1207,6 +1207,29 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
+     // game database already turns it on for Dirge, so it lives in All Settings > Renderer >
+     // advanced and nowhere a player tuning performance would reach for it.
+     CompactAction(str("backend.applyRestart"), "↻", Modifier.fillMaxWidth(), MainActivityRuntime::restart)
++    // The heavy-effect switches apply while the game runs, so they sit where they can be tried on the
++    // scene that lags. The values are the core's GSHeavyEffectMode: 0 Normal, 1 Half size, 2 Skip.
++    if (settings.output.renderer != "software") {
++        val modes = listOf(
++            0 to str("renderer.heavy.normal"),
++            1 to str("renderer.heavy.half"),
++            2 to str("renderer.heavy.skip"),
++        )
++        HorizontalOptions(
++            title = str("renderer.heavyGlow.label"),
++            options = modes,
++            selected = settings.graphics.heavyGlowEffects.coerceIn(0, 2),
++            onSelect = { v -> viewModel.updateSettings { it.copy(graphics = it.graphics.copy(heavyGlowEffects = v)) } },
++            field = "heavyGlowEffects",
++        )
++        HorizontalOptions(
++            title = str("renderer.heavyCloudy.label"),
++            options = modes,
++            selected = settings.graphics.heavyCloudyEffects.coerceIn(0, 2),
++            onSelect = { v -> viewModel.updateSettings { it.copy(graphics = it.graphics.copy(heavyCloudyEffects = v)) } },
++            field = "heavyCloudyEffects",
++        )
++    }
+     HorizontalOptions(
+         title = str("renderer.upscale.label"),
+         // Share the full settings-tab list so the sub-native 0.25/0.5/0.75/Native
+diff --git a/platforms/android/app/src/main/java/com/armsx2/ui/settings/RendererTab.kt b/platforms/android/app/src/main/java/com/armsx2/ui/settings/RendererTab.kt
+index 123af49..4b343e1 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/ui/settings/RendererTab.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/ui/settings/RendererTab.kt
+@@ -102,6 +102,40 @@ fun RendererTab(state: MutableState<Settings>) {
+         modifier = Modifier
+             .fillMaxWidth(),
+     ) {
++        CollapsibleSection(str("renderer.section.heavyEffects"), initiallyExpanded = true) {
++            // The option index is the core's GSHeavyEffectMode value (0 Normal, 1 Half size, 2 Skip).
++            val modes = listOf(str("renderer.heavy.normal"), str("renderer.heavy.half"), str("renderer.heavy.skip"))
++            SegmentedRow(
++                label = str("renderer.heavyGlow.label"),
++                options = modes,
++                selectedIndex = s.graphics.heavyGlowEffects.coerceIn(0, 2),
++                description = str("renderer.heavyGlow.description"),
++                onChange = { apply(s.copy(graphics = s.graphics.copy(heavyGlowEffects = it))) },
++                field = "heavyGlowEffects",
++            )
++            SettingsDivider()
++            SegmentedRow(
++                label = str("renderer.heavyCloudy.label"),
++                options = modes,
++                selectedIndex = s.graphics.heavyCloudyEffects.coerceIn(0, 2),
++                description = str("renderer.heavyCloudy.description"),
++                onChange = { apply(s.copy(graphics = s.graphics.copy(heavyCloudyEffects = it))) },
++                field = "heavyCloudyEffects",
++            )
++            SettingsDivider()
++            IntSliderRow(
++                label = str("renderer.heavyLimit.label"),
++                value = s.graphics.heavyEffectLimit.coerceIn(1, 20),
++                min = 1,
++                max = 20,
++                description = str("renderer.heavyLimit.description"),
++                valueFormatter = { "$it" },
++                onReset = { apply(s.copy(graphics = s.graphics.copy(heavyEffectLimit = 4))) },
++                onChange = { apply(s.copy(graphics = s.graphics.copy(heavyEffectLimit = it))) },
++                field = "heavyEffectLimit",
++            )
++        }
++        SettingsDivider()
+         CollapsibleSection(str("renderer.section.displayResolution"), initiallyExpanded = true) {
+             // Graphics API (OpenGL / Vulkan) + Vulkan custom-driver picker.
+             // from the removed first-run setup renderer page into settings.
+diff --git a/platforms/android/app/src/main/java/com/armsx2/ui/settingshub/SettingsResetFields.kt b/platforms/android/app/src/main/java/com/armsx2/ui/settingshub/SettingsResetFields.kt
+index ed296c5..147982d 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/ui/settingshub/SettingsResetFields.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/ui/settingshub/SettingsResetFields.kt
+@@ -41,6 +41,7 @@ internal val SETTINGS_CATEGORY_FIELDS: Map<SettingsCategory, List<String>> = map
+         "accurateBlendingUnit", "aspectRatio", "casMode", "casSharpness",
+         "customAspectRatio", "customDriverId", "deinterlaceMode", "displayBilinear", "dumpReplaceableTextures", "fmvAspectRatio",
+         "forceMaliFbFetch", "fsrSharpness", "fxaa", "gpuProfile", "gsBackThreadMode", "hardwareDownloadMode",
++        "heavyCloudyEffects", "heavyEffectLimit", "heavyGlowEffects",
+         "hwAa1", "hwAccurateAlphaTest", "hwMipmap", "hwRov", "loadTextureReplacements",
+         "loadTextureReplacementsAsync", "maxAnisotropy", "orientation",
+         "osdShowTextureReplacements", "portraitRenderTop", "landscapeRenderTop", "stretchY", "vrSideBySide", "vrSize", "vrDistance", "vrHeight", "autoProgressiveScan",
+diff --git a/platforms/android/app/src/main/java/com/armsx2/ui/settingshub/SettingsSearchIndex.kt b/platforms/android/app/src/main/java/com/armsx2/ui/settingshub/SettingsSearchIndex.kt
+index 471f31c..7adaabb 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/ui/settingshub/SettingsSearchIndex.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/ui/settingshub/SettingsSearchIndex.kt
+@@ -102,6 +102,9 @@ private val BASE_SEARCH_INDEX: List<SettingsSearchEntry> = listOf(
+     SettingsSearchEntry("renderer.asyncTextureLoading.label", true, SettingsCategory.Graphics, listOf("renderer.section.displayResolution")),
+     SettingsSearchEntry("renderer.precacheTexturePacks.label", true, SettingsCategory.Graphics, listOf("renderer.section.displayResolution")),
+     SettingsSearchEntry("renderer.textureUpscale.label", true, SettingsCategory.Graphics, listOf("renderer.section.displayResolution")),
++    SettingsSearchEntry("renderer.heavyGlow.label", true, SettingsCategory.Graphics, listOf("renderer.section.heavyEffects")),
++    SettingsSearchEntry("renderer.heavyCloudy.label", true, SettingsCategory.Graphics, listOf("renderer.section.heavyEffects")),
++    SettingsSearchEntry("renderer.heavyLimit.label", true, SettingsCategory.Graphics, listOf("renderer.section.heavyEffects")),
+     SettingsSearchEntry("renderer.dumpReplaceableTextures.label", true, SettingsCategory.Graphics, listOf("renderer.section.displayResolution")),
+     SettingsSearchEntry("renderer.texturePackOsd.label", true, SettingsCategory.Graphics, listOf("renderer.section.displayResolution")),
+     SettingsSearchEntry("renderer.rov.label", true, SettingsCategory.Graphics, listOf("renderer.section.blendingAdvanced")),
+-- 
+2.43.0
+

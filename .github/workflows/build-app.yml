@@ -1,0 +1,169 @@
+name: Build A07 PS2 app
+
+# Started by hand (a07_build.sh does it from Termux).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # only to put the build log on the build-logs branch
+
+concurrency:
+  group: build-a07-app
+  cancel-in-progress: true
+
+env:
+  # ARMSX2 source this app is built from. app/patches applies to exactly this commit.
+  UPSTREAM_COMMIT: 2232a8133a5ccaab539110205b2a15fe902ce220
+  APP_ID: io.github.aviseque111.a07ps2
+  APP_LABEL: A07 PS2
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Get the recipe
+        uses: actions/checkout@v7
+        with:
+          path: recipe
+          persist-credentials: false
+
+      - name: Prepare the signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.A07_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.A07_KEYSTORE_PASS }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ]; then
+            echo "error: the signing key secrets are missing; run a07_build.sh" | tee "$RUNNER_TEMP/logs/signing.log"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/a07.p12"
+
+      - name: Get the emulator source
+        uses: actions/checkout@v7
+        with:
+          repository: ARMSX2/ARMSX2
+          ref: ${{ env.UPSTREAM_COMMIT }}
+          path: src
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Apply our changes
+        working-directory: src
+        run: |
+          for p in "$GITHUB_WORKSPACE"/recipe/app/patches/*.patch; do
+            echo "applying ${p##*/}"
+            git apply --whitespace=nowarn "$p"
+          done 2>&1 | tee "$RUNNER_TEMP/logs/patches.log"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install NDK and CMake
+        run: |
+          { yes | sdkmanager "ndk;29.0.14206865" "cmake;3.31.6" >/dev/null || true; } 2>&1 | tee "$RUNNER_TEMP/logs/sdk.log"
+          test -d "$ANDROID_HOME/ndk/29.0.14206865" || { echo "error: the NDK did not install" | tee -a "$RUNNER_TEMP/logs/sdk.log"; exit 1; }
+
+      - name: Fetch shader compiler sources
+        working-directory: src/platforms/android
+        run: python3 app/src/main/cpp/3rdparty/shaderc/utils/git-sync-deps 2>&1 | tee "$RUNNER_TEMP/logs/deps.log"
+
+      - name: Install Rust Android target
+        run: rustup target add aarch64-linux-android 2>&1 | tee "$RUNNER_TEMP/logs/rust.log"
+
+      # A few minutes. A mistake in the menu code shows up here, not after the long native build.
+      - name: Check the app code
+        working-directory: src/platforms/android
+        run: |
+          task=:app:compileGithubReleaseKotlin
+          if ./gradlew help --task "$task" >/dev/null 2>&1; then
+            ./gradlew "$task" -Parmsx2.inAppUpdater=false --stacktrace 2>&1 | tee "$RUNNER_TEMP/logs/kotlin.log"
+          else
+            echo "no task $task; the full build will check the code" | tee "$RUNNER_TEMP/logs/kotlin.log"
+          fi
+
+      # The same speed-optimised recipe ARMSX2 releases for Android 15 phones with ARMv8.2 processors:
+      # profile-guided and link-time optimisation.
+      - name: Build the APK
+        working-directory: src/platforms/android
+        env:
+          KEYSTORE_PASS: ${{ secrets.A07_KEYSTORE_PASS }}
+        run: |
+          umask 077
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=a07\nkeyPassword=%s\n' \
+            "$RUNNER_TEMP/a07.p12" "$KEYSTORE_PASS" "$KEYSTORE_PASS" > armsx2_keystore.properties
+          umask 022
+          ./gradlew :app:assembleGithubRelease --stacktrace \
+            -Parmsx2.minSdk=35 \
+            -Parmsx2.march=armv8.2-a+fp16+dotprod \
+            -Parmsx2.pgo=optimize \
+            -Parmsx2.pgoProfile="$PWD/pgo/armsx2.profdata" \
+            -Parmsx2.applicationId="$APP_ID" \
+            -Parmsx2.appLabel="$APP_LABEL" \
+            -Parmsx2.inAppUpdater=false \
+            -Parmsx2.versionCode="$((1000 + GITHUB_RUN_NUMBER))" \
+            -Parmsx2.versionName="0.1.$GITHUB_RUN_NUMBER" \
+            -Parmsx2.commit="${GITHUB_SHA::10}" 2>&1 | tee "$RUNNER_TEMP/logs/build.log"
+
+      - name: Check the APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/apk"
+          shopt -s nullglob
+          apks=(src/platforms/android/app/build/outputs/apk/github/release/*.apk)
+          [ "${#apks[@]}" -eq 1 ] || { echo "error: expected one APK, found ${#apks[@]}" | tee "$RUNNER_TEMP/logs/check.log"; exit 1; }
+          cp "${apks[0]}" "$RUNNER_TEMP/apk/A07-PS2-0.1.$GITHUB_RUN_NUMBER.apk"
+          unzip -p "${apks[0]}" lib/arm64-v8a/libemucore.so > "$RUNNER_TEMP/libemucore.so"
+          {
+            echo "apk bytes: $(stat -c %s "${apks[0]}")"
+            echo "core bytes: $(stat -c %s "$RUNNER_TEMP/libemucore.so")"
+            for word in HeavyGlowEffects HeavyCloudyEffects HeavyEffectLimit halfsize.glsl; do
+              echo "$word: $(grep -a -o -F "$word" "$RUNNER_TEMP/libemucore.so" | wc -l)"
+            done
+          } | tee "$RUNNER_TEMP/logs/check.log"
+          grep -a -q -F HeavyGlowEffects "$RUNNER_TEMP/libemucore.so" ||
+            { echo "error: the new switches are not in the app" | tee -a "$RUNNER_TEMP/logs/check.log"; exit 1; }
+
+      - name: Keep the APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: a07-ps2-apk
+          path: ${{ runner.temp }}/apk/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # Replaces the build-logs branch with this run's log. It never touches the main branch.
+      - name: Publish the build log
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          cd "$RUNNER_TEMP/logs"
+          printf 'run=%s result=%s recipe=%s\n' "$GITHUB_RUN_NUMBER" "$RESULT" "$GITHUB_SHA" > summary.txt
+          df -h / >> summary.txt
+          grep -h -n -E '(^e: |[ :]error:|error\[|FAILED|What went wrong|No space left|Killed)' ./*.log > errors.txt || true
+          for f in ./*.log ./errors.txt; do
+            if [ -f "$f" ] && [ "$(stat -c %s "$f")" -gt 8000000 ]; then
+              tail -c 8000000 "$f" > "$f.tail"
+              mv "$f.tail" "$f"
+            fi
+          done
+          git init -q -b build-logs
+          git add -A
+          git -c user.name=build -c user.email=build@users.noreply.github.com commit -q -m "build log $GITHUB_RUN_NUMBER ($RESULT)"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" build-logs

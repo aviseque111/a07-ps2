@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 03:42:37 +0600
+Subject: [PATCH 3/3] Android: let a build turn the in-app updater off
+
+-Parmsx2.inAppUpdater=false builds the sideload flavor without offering upstream's releases as updates.
+The default is unchanged.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01B2oSmH8J37VfuAUHDyui4h
+---
+ platforms/android/app/build.gradle.kts | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/platforms/android/app/build.gradle.kts b/platforms/android/app/build.gradle.kts
+index 3ec83e0..4c7ec72 100644
+--- a/platforms/android/app/build.gradle.kts
++++ b/platforms/android/app/build.gradle.kts
+@@ -286,7 +286,9 @@ android {
+             // In-app GitHub-release updater. Github flavor only — Play forbids self-updating,
+             // so the real updater + REQUEST_INSTALL_PACKAGES live in src/github and this stays
+             // false for play (which uses the src/play no-op stub).
+-            buildConfigField("boolean", "IN_APP_UPDATER", "true")
++            // -Parmsx2.inAppUpdater=false: for builds which are not upstream's own, so they are never
++            // offered upstream's releases as an update.
++            buildConfigField("boolean", "IN_APP_UPDATER", providers.gradleProperty("armsx2.inAppUpdater").getOrElse("true"))
+             // LSFG frame generation. Github flavor only, for two independent reasons: the
+             // upstream project's consumer app is licensed "No Play Store", and the feature
+             // only works when the user supplies their own Lossless.dll, which is not a shape
+-- 
+2.43.0
+

@@ -1,0 +1,1168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 22:55:20 +0600
+Subject: [PATCH 1/3] GS: switches for heavy see-through effects (smoke, fire,
+ fog)
+
+Two settings, HeavyGlowEffects and HeavyCloudyEffects, each normal, half size or left out. A draw is only
+touched once one group of see-through draws covers more than HeavyEffectLimit full pictures in a field.
+Half size (Vulkan) gathers consecutive draws in a small layer which is laid on the picture before anything
+else is drawn, copied or read.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01B2oSmH8J37VfuAUHDyui4h
+---
+ bin/resources/shaders/vulkan/halfsize.glsl |  67 ++++
+ pcsx2/CMakeLists.txt                       |   1 +
+ pcsx2/Config.h                             |  13 +
+ pcsx2/GS/Renderers/Common/GSDevice.cpp     |   5 +
+ pcsx2/GS/Renderers/Common/GSDevice.h       |  37 ++
+ pcsx2/GS/Renderers/HW/GSHeavyEffects.h     | 148 ++++++++
+ pcsx2/GS/Renderers/HW/GSRendererHW.cpp     | 107 +++++-
+ pcsx2/GS/Renderers/HW/GSRendererHW.h       |   9 +
+ pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp   | 415 ++++++++++++++++++++-
+ pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h     |  49 +++
+ pcsx2/Pcsx2Config.cpp                      |   9 +
+ 11 files changed, 854 insertions(+), 6 deletions(-)
+ create mode 100644 bin/resources/shaders/vulkan/halfsize.glsl
+ create mode 100644 pcsx2/GS/Renderers/HW/GSHeavyEffects.h
+
+diff --git a/bin/resources/shaders/vulkan/halfsize.glsl b/bin/resources/shaders/vulkan/halfsize.glsl
+new file mode 100644
+index 0000000..0271aec
+--- /dev/null
++++ b/bin/resources/shaders/vulkan/halfsize.glsl
+@@ -0,0 +1,67 @@
++// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
++// SPDX-License-Identifier: GPL-3.0+
++
++// Helpers for drawing a heavy see-through effect into a half-size layer.
++
++#ifdef VERTEX_SHADER
++
++#ifdef vs_half_combine
++
++// One triangle covering the whole target, made without a vertex buffer. The scissor rectangle limits it.
++layout(location = 0) out vec2 v_tex;
++
++void vs_half_combine()
++{
++	v_tex = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
++	gl_Position = vec4(v_tex * 2.0f - 1.0f, 0.5f, 1.0f);
++}
++
++#else
++
++layout(location = 0) in vec4 a_pos;
++layout(location = 1) in vec2 a_tex;
++
++layout(location = 0) out vec2 v_tex;
++
++void main()
++{
++	gl_Position = vec4(a_pos.x, -a_pos.y, a_pos.z, a_pos.w);
++	v_tex = a_tex;
++}
++
++#endif
++
++#endif
++
++#ifdef FRAGMENT_SHADER
++
++layout(location = 0) in vec2 v_tex;
++layout(set = 0, binding = 0) uniform sampler2D samp0;
++
++#ifdef ps_half_depth
++// Each pixel of the small depth buffer takes the farthest (smallest) value of the block it covers,
++// so that the effect is not cut away along the edges of nearer objects.
++void ps_half_depth()
++{
++	ivec2 size = textureSize(samp0, 0);
++	ivec2 p = ivec2(floor(v_tex * vec2(size) - 0.5f));
++	ivec2 lo = clamp(p, ivec2(0), size - 1);
++	ivec2 hi = clamp(p + 1, ivec2(0), size - 1);
++	float top = min(texelFetch(samp0, lo, 0).r, texelFetch(samp0, ivec2(hi.x, lo.y), 0).r);
++	float bottom = min(texelFetch(samp0, ivec2(lo.x, hi.y), 0).r, texelFetch(samp0, hi, 0).r);
++	gl_FragDepth = min(top, bottom);
++}
++#endif
++
++#ifdef ps_half_combine
++// The layer holds the effect's own colour, and in alpha how much of the picture behind stays visible.
++// The blend state decides how the two are put together.
++layout(location = 0) out vec4 o_col0;
++
++void ps_half_combine()
++{
++	o_col0 = texture(samp0, v_tex);
++}
++#endif
++
++#endif
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index 6bc1bb8..fb7cae8 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -754,6 +754,7 @@ set(pcsx2GSHeaders
+ 	GS/Renderers/HW/GSLineRuns.h
+ 	GS/Renderers/HW/GSBurstMemo.h
+ 	GS/Renderers/HW/GSDrawRow.h
++	GS/Renderers/HW/GSHeavyEffects.h
+ 	GS/Renderers/HW/GSDepthFormatMove.h
+ 	GS/Renderers/HW/GSLineWalk.h
+ 	GS/Renderers/HW/GSPointPlace.h
+diff --git a/pcsx2/Config.h b/pcsx2/Config.h
+index fe99269..26713c0 100644
+--- a/pcsx2/Config.h
++++ b/pcsx2/Config.h
+@@ -532,6 +532,13 @@ enum class GSTextureInRtMode : u8
+ 	MergeTargets,
+ };
+ 
++enum class GSHeavyEffectMode : u8
++{
++	Normal,
++	HalfSize,
++	Skip,
++};
++
+ enum class GSLimit24BitDepth : u8
+ {
+ 	Disabled,
+@@ -1026,6 +1033,12 @@ struct Pcsx2Config
+ 		};
+ 
+ 		int VsyncQueueSize = 2;
++		/// What to do with heavy see-through effects which only brighten the picture, and with the other kinds.
++		GSHeavyEffectMode HeavyGlowEffects = GSHeavyEffectMode::Normal;
++		GSHeavyEffectMode HeavyCloudyEffects = GSHeavyEffectMode::Normal;
++
++		/// Full 640x448 pictures a group of see-through draws may cover per field before it counts as heavy.
++		int HeavyEffectLimit = 4;
+ 
+ 		float FramerateNTSC = DEFAULT_FRAME_RATE_NTSC;
+ 		float FrameratePAL = DEFAULT_FRAME_RATE_PAL;
+diff --git a/pcsx2/GS/Renderers/Common/GSDevice.cpp b/pcsx2/GS/Renderers/Common/GSDevice.cpp
+index 104f3ba..fd4e791 100644
+--- a/pcsx2/GS/Renderers/Common/GSDevice.cpp
++++ b/pcsx2/GS/Renderers/Common/GSDevice.cpp
+@@ -933,6 +933,9 @@ void GSDevice::Recycle(GSTexture* t)
+ 	if (!t)
+ 		return;
+ 
++	if (m_half_layer_open)
++		DoCloseHalfSizeLayerFor(t);
++
+ 	// Holding the texture back is much cheaper than flushing for it. The texture cache has
+ 	// dropped its reference, so nobody but the queue can still name it, and the queue is
+ 	// drained before this list is.
+@@ -1289,6 +1292,7 @@ void GSDevice::StretchRectAutoMask(GSTexture* sTex, GSTexture* dTex, bool red, b
+ 
+ void GSDevice::RenderHW(GSHWDrawConfig& config)
+ {
++	CloseHalfSizeLayer();
+ 	if (m_rows_defer)
+ 		RowsOtherDraw();
+ 	// m_flushing: we are already inside Emit(), so this is a draw the backend is issuing
+@@ -1325,6 +1329,7 @@ bool GSDevice::DeferredDrawsReference(const GSTexture* tex) const
+ 
+ void GSDevice::DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache)
+ {
++	CloseHalfSizeLayer();
+ 	m_rows_serial++;
+ 	// m_flushing: a row drawn while pending rows are recorded. The scheduler holds draws only with coalescing on, and
+ 	// the two would have to be ordered against each other: rows wait only with it off.
+diff --git a/pcsx2/GS/Renderers/Common/GSDevice.h b/pcsx2/GS/Renderers/Common/GSDevice.h
+index 589bda2..db77f25 100644
+--- a/pcsx2/GS/Renderers/Common/GSDevice.h
++++ b/pcsx2/GS/Renderers/Common/GSDevice.h
+@@ -1826,6 +1826,7 @@ protected:
+ 	std::unique_ptr<GSRowEmitter> m_rows;
+ 	u64 m_rows_serial = 0; ///< raised by every DrawRow: what a backend asks about one row it may keep for that row
+ 	bool m_rows_defer = false;
++	bool m_half_layer_open = false; ///< the backend holds a half-size layer it has not put on its target yet
+ 	u32 m_deferred_draw_count = 0;
+ 	bool m_flushing = false;
+ 
+@@ -1934,6 +1935,13 @@ protected:
+ 	/// anything else is (GSRowEmitter.h). The default is the ordinary draw.
+ 	virtual void DoDrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache) { DoRenderHW(config); }
+ 
++	// The half-size layer (see RenderHWHalfSize). Backends without it never set m_half_layer_open.
++	virtual bool DoRenderHWHalfSize(const GSHWDrawConfig& config, bool open_new) { return false; }
++	/// Puts the open half-size layer on its target.
++	virtual void DoCloseHalfSizeLayer() {}
++	/// The same, only if the layer belongs to this target or depth buffer.
++	virtual void DoCloseHalfSizeLayerFor(const GSTexture* tex) {}
++
+ 	// The row emitter's backend (GSRowEmitter.h). Only where m_rows_defer.
+ 	/// Takes a row into the backend's open group of the bases' side, or opens one with it (recording an open group it
+ 	/// cannot join first). False: the row is drawn now, after the open group (RowsRecordOpen, then DoDrawRow).
+@@ -2332,6 +2340,35 @@ public:
+ 	/// observe it, after later bases on the same targets.
+ 	void DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache);
+ 
++	/// Draws a see-through effect at half size in a layer which goes on the target before anything else is drawn.
++	/// With open_new false the draw only joins a layer which is already open. Returns false when the draw was not
++	/// taken, and then the caller draws it the ordinary way.
++	bool RenderHWHalfSize(const GSHWDrawConfig& config, bool open_new)
++	{
++		// Nothing can join when no layer is open, so there is nothing to disturb.
++		if (!open_new && !m_half_layer_open)
++			return false;
++
++		FlushDeferredDraws();
++		if (m_rows_defer)
++			RowsOtherDraw();
++		return DoRenderHWHalfSize(config, open_new);
++	}
++
++	/// A draw the hardware renderer built and then dropped: rows after it do not follow on from rows before it.
++	void NoteDrawLeftOut()
++	{
++		if (m_rows_defer)
++			RowsOtherDraw();
++	}
++
++	/// Anything which reads or writes pictures has to see the half-size layer on its target first.
++	__fi void CloseHalfSizeLayer()
++	{
++		if (m_half_layer_open)
++			DoCloseHalfSizeLayer();
++	}
++
+ 
+ 
+ 	/// Emits any draws the render-pass scheduler is holding back, in an order that
+diff --git a/pcsx2/GS/Renderers/HW/GSHeavyEffects.h b/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
+new file mode 100644
+index 0000000..89403fa
+--- /dev/null
++++ b/pcsx2/GS/Renderers/HW/GSHeavyEffects.h
+@@ -0,0 +1,148 @@
++// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
++// SPDX-License-Identifier: GPL-3.0+
++
++#pragma once
++
++#include "GS/GSRegs.h"
++#include "GS/Renderers/Common/GSVertex.h"
++
++#include <algorithm>
++#include <cmath>
++#include <unordered_map>
++
++/// Finds large stacks of see-through layers (typically fire, smoke, explosions and dust), so that the
++/// renderer can draw them at half size, or leave them out, on GPUs which cannot fill them fast enough.
++///
++/// The GS is never told what a triangle depicts. Draws are therefore grouped by the texture and blend
++/// equation they use, and a group counts as heavy once the area it covers within one video field passes
++/// a limit. This is a guess about the picture, not emulation: anything built the same way is caught too.
++/// Needs proper testing across games.
++class GSHeavyEffects
++{
++public:
++	enum class Kind : u8
++	{
++		None,
++		Glow, ///< Added on top of the picture: it can only make pixels brighter.
++		Cloudy, ///< Mixed with or taken away from the picture: it can hide or darken what is behind.
++	};
++
++	/// The unit of the limit setting: one full 640x448 picture at the console's own resolution.
++	static constexpr float PIXELS_PER_SCREEN = 640.0f * 448.0f;
++
++	/// Least amount of effect worth opening a half-size layer for: one draw, or several in a row. Preparing and
++	/// laying back the layer has a cost each time, so opening one for less is no faster, or slower. Measured on a
++	/// Mali-G57 with the malisx2 0.6.1 driver at native resolution: fire broke even at about 0.6 screens, so 1
++	/// leaves a margin. Needs proper testing with other games and phones.
++	static constexpr float MIN_HALF_SIZE_SCREENS = 1.0f;
++
++	/// How many fields a group still counts as heavy after it was last heavy. Games which draw a picture every
++	/// second or third field would otherwise show the effect again and again.
++	static constexpr u32 HOLD_FIELDS = 4;
++
++	static Kind Classify(const GIFRegALPHA& alpha)
++	{
++		// The GS computes (A - B) * C + D, with A/B/D picking Cs, Cd or zero, and C picking As, Ad or FIX.
++		// Blending by the destination's alpha is mostly used for shadows and screen effects, so leave it.
++		if (alpha.C != 0 && alpha.C != 2)
++			return Kind::None;
++
++		if (alpha.A == 0 && alpha.B == 2 && alpha.D == 1) // Cs * C + Cd
++			return Kind::Glow;
++
++		if ((alpha.A == 0 && alpha.B == 1 && alpha.D == 1) || // (Cs - Cd) * C + Cd
++			(alpha.A == 1 && alpha.B == 0 && alpha.D == 0) || // (Cd - Cs) * C + Cs
++			(alpha.A == 2 && alpha.B == 0 && alpha.D == 1)) // Cd - Cs * C
++		{
++			return Kind::Cloudy;
++		}
++
++		return Kind::None;
++	}
++
++	/// Estimates how many pixels the primitives cover inside the scissor rectangle, overlaps counted each time.
++	/// A triangle which crosses the edge is scaled by the part of its bounding box that is inside.
++	static float CoveredPixels(const GSVertex* vertices, const u16* indices, u32 index_count, bool sprites,
++		const GIFRegXYOFFSET& offset, const GSVector4i& scissor)
++	{
++		const int ofx = static_cast<int>(offset.OFX);
++		const int ofy = static_cast<int>(offset.OFY);
++		const float left = static_cast<float>(scissor.x), top = static_cast<float>(scissor.y);
++		const float right = static_cast<float>(scissor.z), bottom = static_cast<float>(scissor.w);
++		const u32 corners = sprites ? 2 : 3;
++		float total = 0.0f;
++
++		for (u32 i = 0; i + corners <= index_count; i += corners)
++		{
++			float x[3], y[3];
++			for (u32 c = 0; c < corners; c++)
++			{
++				const GSVertex& v = vertices[indices[i + c]];
++				x[c] = static_cast<float>(static_cast<int>(v.XYZ.X) - ofx) / 16.0f;
++				y[c] = static_cast<float>(static_cast<int>(v.XYZ.Y) - ofy) / 16.0f;
++			}
++			if (sprites)
++			{
++				x[2] = x[1];
++				y[2] = y[1];
++			}
++
++			const float min_x = std::min({x[0], x[1], x[2]}), max_x = std::max({x[0], x[1], x[2]});
++			const float min_y = std::min({y[0], y[1], y[2]}), max_y = std::max({y[0], y[1], y[2]});
++			const float inside = std::max(std::min(max_x, right) - std::max(min_x, left), 0.0f) *
++								 std::max(std::min(max_y, bottom) - std::max(min_y, top), 0.0f);
++			if (inside <= 0.0f)
++				continue;
++
++			if (sprites)
++			{
++				total += inside;
++			}
++			else
++			{
++				const float area = std::abs((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])) * 0.5f;
++				total += area * (inside / ((max_x - min_x) * (max_y - min_y)));
++			}
++		}
++
++		return total;
++	}
++
++	/// Counts a draw towards its group. Returns true if the group is heavy.
++	bool Add(const GIFRegTEX0& tex0, const GIFRegALPHA& alpha, float pixels, float limit_screens)
++	{
++		const u64 key = static_cast<u64>(tex0.TBP0) | (static_cast<u64>(tex0.PSM) << 14) |
++						(static_cast<u64>(alpha.A | (alpha.B << 2) | (alpha.C << 4) | (alpha.D << 6)) << 20);
++		Group& group = m_groups[key];
++		group.screens += pixels / PIXELS_PER_SCREEN;
++
++		if (group.hold == 0 && group.screens <= limit_screens)
++			return false;
++
++		return true;
++	}
++
++	/// Call after each video field in which something happened.
++	void EndField(float limit_screens)
++	{
++		for (auto it = m_groups.begin(); it != m_groups.end();)
++		{
++			Group& group = it->second;
++			if (group.screens > limit_screens)
++				group.hold = HOLD_FIELDS;
++			else if (group.hold > 0)
++				group.hold--;
++			group.screens = 0.0f;
++			it = (group.hold == 0) ? m_groups.erase(it) : std::next(it);
++		}
++	}
++
++private:
++	struct Group
++	{
++		float screens = 0.0f; ///< Area covered so far in this field.
++		u32 hold = 0; ///< Fields left for which the group still counts as heavy.
++	};
++
++	std::unordered_map<u64, Group> m_groups;
++};
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+index abcb43f..2f04782 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+@@ -242,6 +242,9 @@ void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
+ 	m_skip = 0;
+ 	m_skip_offset = 0;
+ 
++	if (!idle_frame)
++		m_heavy_effects.EndField(static_cast<float>(GSConfig.HeavyEffectLimit));
++
+ 	GSRenderer::VSync(field, registers_written, idle_frame);
+ }
+ 
+@@ -13353,6 +13356,82 @@ __fi void GSRendererHW::CorrectATEAlphaRange()
+ 	}
+ }
+ 
++// Which kind of see-through effect this draw could be, going by the GS registers alone.
++GSHeavyEffects::Kind GSRendererHW::HeavyEffectCandidate(const GSTextureCache::Target* ds) const
++{
++	if (GSConfig.HeavyGlowEffects == GSHeavyEffectMode::Normal && GSConfig.HeavyCloudyEffects == GSHeavyEffectMode::Normal)
++		return GSHeavyEffects::Kind::None;
++
++	// Textured and blended shapes which are hidden by nearer objects, i.e. things placed in the 3D scene.
++	// Menus, subtitles and whole-screen filters normally skip the depth test.
++	if (!PRIM->ABE || !PRIM->TME || !ds || !m_cached_ctx.TEST.ZTE || m_cached_ctx.TEST.ZTST < ZTST_GEQUAL ||
++		(m_vt.m_primclass != GS_TRIANGLE_CLASS && m_vt.m_primclass != GS_SPRITE_CLASS))
++	{
++		return GSHeavyEffects::Kind::None;
++	}
++
++	const GSHeavyEffects::Kind kind = GSHeavyEffects::Classify(m_context->ALPHA);
++	if ((kind == GSHeavyEffects::Kind::Glow && GSConfig.HeavyGlowEffects == GSHeavyEffectMode::Normal) ||
++		(kind == GSHeavyEffects::Kind::Cloudy && GSConfig.HeavyCloudyEffects == GSHeavyEffectMode::Normal))
++	{
++		return GSHeavyEffects::Kind::None;
++	}
++
++	return kind;
++}
++
++// Whether leaving out the finished draw, or drawing it differently, leaves everything later draws
++// depend on as it was.
++bool GSRendererHW::CanChangeDraw(const GSTextureCache::Target* rt, const GSTextureCache::Source* tex) const
++{
++	// It must show colour, and must not write depth in either pass.
++	if (!rt || m_conf.colormask.wrgba == 0 || m_conf.depth.zwe ||
++		(m_conf.alpha_second_pass.enable && m_conf.alpha_second_pass.depth.zwe))
++	{
++		return false;
++	}
++
++	// It must really be see-through. The registers can describe a blend which leaves the picture behind
++	// nowhere to show; that is solid scenery.
++	if (m_blend_identity || (!m_conf.blend.enable && !m_conf.ps.IsSWBlending()))
++		return false;
++
++	// Reading a picture the game has drawn itself points to a screen effect rather than a particle.
++	if (!tex || tex->IsFromTarget() || m_conf.tex_hazard != GSHWDrawConfig::TEX_HAZARD_NONE)
++		return false;
++
++	// Draws which take part in a longer sequence inside the renderer have to run: counting in the
++	// alpha or stencil channel is how some games make shadows.
++	return !m_channel_shuffle && !m_conf.ps.shuffle && !m_conf.ps.IsFeedbackLoopDepth() && !m_conf.ps.HasDepthROV() &&
++		   m_conf.colclip_mode == GSHWDrawConfig::ColClipMode::NoModify &&
++		   m_conf.destination_alpha == GSHWDrawConfig::DestinationAlphaMode::Off &&
++		   m_conf.date_copy == GSAlphaBitLogicOp::NoDateCopy &&
++		   m_conf.colormask.logic_op == GSAlphaBitLogicOp::Off && !m_conf.stencil_counter.enable &&
++		   !m_conf.ps.stencil_counter;
++}
++
++// Draws the finished draw into a half-size layer, if that is worth doing.
++bool GSRendererHW::DrawAtHalfSize(float screens)
++{
++	// Joining a layer which is already open costs next to nothing, however small the draw.
++	if (g_gs_device->RenderHWHalfSize(m_conf, false))
++		return true;
++
++	// Opening one costs about the same for any draw. Wait until there is enough in this draw, or in a run of
++	// draws into the same picture, of which this one is probably not the last.
++	if (s_n - m_half_waiting_draw > 1 || m_conf.rt != m_half_waiting_rt)
++		m_half_waiting_screens = 0.0f;
++	m_half_waiting_screens += screens;
++	m_half_waiting_draw = s_n;
++	m_half_waiting_rt = m_conf.rt;
++
++	if (m_half_waiting_screens < GSHeavyEffects::MIN_HALF_SIZE_SCREENS || !g_gs_device->RenderHWHalfSize(m_conf, true))
++		return false;
++
++	m_half_waiting_screens = 0.0f;
++	return true;
++}
++
+ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Target* ds, GSTextureCache::Source* tex, const TextureMinMaxResult& tmm)
+ {
+ #ifdef ENABLE_OGL_DEBUG
+@@ -13364,6 +13443,12 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
+ 		area_out.x, area_out.y, area_out.z, area_out.w);
+ #endif
+ 
++	// Measured here, before anything below rewrites the vertex list.
++	const GSHeavyEffects::Kind heavy_kind = HeavyEffectCandidate(ds);
++	const float heavy_pixels = (heavy_kind == GSHeavyEffects::Kind::None) ? 0.0f :
++		GSHeavyEffects::CoveredPixels(m_vertex->buff, m_index->buff, m_index->tail,
++			m_vt.m_primclass == GS_SPRITE_CLASS, m_context->XYOFFSET, m_context->scissor.in);
++
+ 	DATEOptions date_options;
+ 	date_options.enabled = rt && m_cached_ctx.TEST.DATE && m_cached_ctx.FRAME.PSM != PSMCT24;
+ 	date_options.primid = false;
+@@ -13486,11 +13571,31 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
+ 	// exists here.
+ 	GSDrawLog::EndDraw(m_conf, static_cast<u8>(m_prim_overlap));
+ 
++	GSHeavyEffectMode heavy_mode = GSHeavyEffectMode::Normal;
++	if (heavy_kind != GSHeavyEffects::Kind::None && CanChangeDraw(rt, tex) &&
++		m_heavy_effects.Add(m_cached_ctx.TEX0, m_context->ALPHA, heavy_pixels, static_cast<float>(GSConfig.HeavyEffectLimit)))
++	{
++		heavy_mode = (heavy_kind == GSHeavyEffects::Kind::Glow) ? GSConfig.HeavyGlowEffects : GSConfig.HeavyCloudyEffects;
++	}
++	const float heavy_screens = heavy_pixels / GSHeavyEffects::PIXELS_PER_SCREEN;
++
+ 	if (!m_channel_shuffle_width)
+ 	{
+ 		m_draw_color_dispatch_accepted = rt && m_conf.rt == rt->m_texture && m_conf.colormask.wrgba != 0;
++
++		if (heavy_mode == GSHeavyEffectMode::Skip)
++		{
++			g_gs_device->NoteDrawLeftOut();
++			DevCon.WriteLn("HW: Leaving out draw %lld (%s, %.2f screens)", s_n,
++				(heavy_kind == GSHeavyEffects::Kind::Glow) ? "glow" : "cloudy", heavy_screens);
++		}
++		else if (heavy_mode == GSHeavyEffectMode::HalfSize && DrawAtHalfSize(heavy_screens))
++		{
++			DevCon.WriteLn("HW: Drew draw %lld at half size (%s, %.2f screens)", s_n,
++				(heavy_kind == GSHeavyEffects::Kind::Glow) ? "glow" : "cloudy", heavy_screens);
++		}
+ 		// A draw whose state came from the table hands the device that entry's cache with it.
+-		if (m_draw_entry != GSDrawRows::StateTable::NONE)
++		else if (m_draw_entry != GSDrawRows::StateTable::NONE)
+ 			g_gs_device->DrawRow(m_conf, m_states.Device(m_draw_entry));
+ 		else
+ 			g_gs_device->RenderHW(m_conf);
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.h b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+index 7fcfce2..9b17243 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.h
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+@@ -7,6 +7,7 @@
+ #include "GS/Renderers/HW/GSBurstMemo.h"
+ #include "GS/Renderers/HW/GSDrawAlphaMask.h"
+ #include "GS/Renderers/HW/GSDrawRow.h"
++#include "GS/Renderers/HW/GSHeavyEffects.h"
+ #include "GS/Renderers/Common/GSBlendCarry.h"
+ #include "GS/Renderers/Common/GSFunctionMap.h"
+ #include "GS/Renderers/Common/GSNativeTexelGridPolicy.h"
+@@ -234,6 +235,9 @@ private:
+ 	void CorrectSpriteCoverageForUpscale(GSTextureCache::Target* rt);
+ 
+ 	void DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Target* ds, GSTextureCache::Source* tex, const TextureMinMaxResult& tmm);
++	GSHeavyEffects::Kind HeavyEffectCandidate(const GSTextureCache::Target* ds) const;
++	bool CanChangeDraw(const GSTextureCache::Target* rt, const GSTextureCache::Source* tex) const;
++	bool DrawAtHalfSize(float screens);
+ 
+ 	void ResetStates();
+ 
+@@ -579,6 +583,11 @@ private:
+ 	s8 m_state_caps = -1; ///< whether the device and settings allow state entries; -1 until known
+ 
+ 	GSHWDrawConfig m_conf = {};
++	GSHeavyEffects m_heavy_effects;
++	// Heavy draws in a row which were drawn normally, being too little to open a half-size layer for.
++	float m_half_waiting_screens = 0.0f;
++	u64 m_half_waiting_draw = 0;
++	const GSTexture* m_half_waiting_rt = nullptr;
+ 	HWCachedCtx m_cached_ctx;
+ 
+ 	// The alpha byte of FBMSK that the exact alpha drop cleared out of this draw, or
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index 5b6dfe8..b6a85d7 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -3363,6 +3363,9 @@ void GSDeviceVK::Destroy()
+ 
+ 	std::unique_lock lock(s_instance_mutex);
+ 
++	// Puts an open half-size layer away while its pictures still exist.
++	CloseHalfSizeLayer();
++
+ 	GSDriverReport::ClearActiveVulkanDriver();
+ 
+ 	GSDevice::Destroy();
+@@ -7826,6 +7829,22 @@ void GSDeviceVK::DestroyResources()
+ 	m_rows_defer = false;
+ 	m_emitter.reset();
+ 
++	for (VkPipeline& pipeline : m_half_depth_pipelines)
++	{
++		if (pipeline != VK_NULL_HANDLE)
++			vkDestroyPipeline(m_device, pipeline, nullptr);
++		pipeline = VK_NULL_HANDLE;
++	}
++	for (auto& masks : m_half_combine_pipelines)
++	{
++		for (VkPipeline& pipeline : masks)
++		{
++			if (pipeline != VK_NULL_HANDLE)
++				vkDestroyPipeline(m_device, pipeline, nullptr);
++			pipeline = VK_NULL_HANDLE;
++		}
++	}
++
+ 	if (m_tfx_ubo_descriptor_set != VK_NULL_HANDLE)
+ 		FreePersistentDescriptorSet(m_tfx_ubo_descriptor_set);
+ 
+@@ -8178,7 +8197,7 @@ VkPipeline GSDeviceVK::CreateTFXPipeline(const PipelineSelector& p)
+ 	else
+ 	{
+ 		gpb.SetRenderPass(
+-			GetTFXRenderPass(p.rt, DepthSlot(p), p.ps.colclip_hw, p.dss.date,
++			GetTFXRenderPass(p.rt, DepthSlot(p), p.ps.colclip_hw || IsWideRT(p), p.dss.date,
+ 				p.IsRTFeedbackLoop(), p.IsTestingAndSamplingDepth(),
+ 				p.rt ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+ 				p.ds ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE),
+@@ -8441,9 +8460,9 @@ bool GSDeviceVK::IsLoadableTFXKey(const PipelineSelector& p)
+ 		return false;
+ 
+ 	// The flag word holds topology (2 bits), rt, ds, line_width, feedback_loop_flags (3), raster_order,
+-	// stencil_counter (2) and TFX_KEY_DS_STENCIL: twelve bits, and stencil_counter goes to 2. The vertex selector uses
+-	// nine bits.
+-	return p.topology <= static_cast<u32>(GSHWDrawConfig::Topology::Triangle) && (p.key >> 12) == 0 &&
++	// stencil_counter (2), TFX_KEY_DS_STENCIL and TFX_KEY_WIDE_RT: thirteen bits, and stencil_counter goes to 2. The
++	// vertex selector uses nine bits.
++	return p.topology <= static_cast<u32>(GSHWDrawConfig::Topology::Triangle) && (p.key >> 13) == 0 &&
+ 		   p.stencil_counter <= 2 && (p.vs.key >> 9) == 0 && p.bs.op <= GSDevice::OP_REV_SUBTRACT &&
+ 		   p.vs.expand <= GSHWDrawConfig::VSExpand::TriangleAA1 && p.dss._free == 0 &&
+ 		   p.cms._free == 0 && p.ps.atst <= GSShader::PS_ATST::NOTEQUAL && p.ps.afail <= GSShader::PS_AFAIL::RGB_ONLY_SW_Z &&
+@@ -8958,6 +8977,9 @@ void GSDeviceVK::ExecuteCommandBufferAndRestartRenderPass(bool wait_for_completi
+ 	const std::array<GSTextureVK*, NUM_TFX_TEXTURES> tfx_textures = m_tfx_textures;
+ 	const GSTextureVK* const utility_texture = m_utility_texture;
+ 
++	// Submitting changes no picture, so an open half-size layer carries on in the next command buffer.
++	const bool half_hold = std::exchange(m_half_batch.hold, true);
++
+ 	EndRenderPass();
+ 	ExecuteCommandBuffer(GetWaitType(wait_for_completion, GSConfig.HWSpinCPUForReadbacks));
+ 
+@@ -8982,6 +9004,8 @@ void GSDeviceVK::ExecuteCommandBufferAndRestartRenderPass(bool wait_for_completi
+ 			VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+ 			m_utility_push_constants_size, m_utility_push_constants.data());
+ 	}
++
++	m_half_batch.hold = half_hold;
+ }
+ 
+ void GSDeviceVK::ExecuteCommandBufferAndRestartPresent(bool wait_for_completion, const char* reason, ...)
+@@ -9303,6 +9327,10 @@ void GSDeviceVK::SetUtilityPushConstants(const void* data, u32 size)
+ 
+ void GSDeviceVK::UnbindTexture(GSTextureVK* tex)
+ {
++	// An open half-size layer still has to be laid on its picture, so do that while the picture exists.
++	if (m_half_layer_open)
++		DoCloseHalfSizeLayerFor(tex);
++
+ 	// The groups waiting for the driver's run entry keep the textures they sample, and the ordinary
+ 	// calls read those objects when the groups are recorded.
+ 	if (!m_run_groups.empty() || m_run_group_open)
+@@ -9420,6 +9448,10 @@ void GSDeviceVK::EndRenderPass()
+ 	m_render_pass_serial++;
+ 
+ 	vkCmdEndRenderPass(GetCurrentCommandBuffer());
++
++	// Something else is about to happen, so an open half-size layer has to be on the picture first.
++	if (m_half_batch.rt && !m_half_batch.hold)
++		CloseHalfSizeBatch();
+ }
+ 
+ void GSDeviceVK::SetViewport(const VkViewport& viewport)
+@@ -10736,7 +10768,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
+ 				draw_rt ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+ 				VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+ 				pipe.IsRTFeedbackLoop(), pipe.IsTestingAndSamplingDepth()) :
+-			GetTFXRenderPass(pipe.rt, DepthSlot(pipe), pipe.ps.colclip_hw,
++			GetTFXRenderPass(pipe.rt, DepthSlot(pipe), pipe.ps.colclip_hw || IsWideRT(pipe),
+ 				config.destination_alpha == GSHWDrawConfig::DestinationAlphaMode::Stencil, pipe.IsRTFeedbackLoop(),
+ 				pipe.IsTestingAndSamplingDepth(), rt_op, ds_op);
+ 		const bool is_clearing_rt = (rt_op == VK_ATTACHMENT_LOAD_OP_CLEAR || ds_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+@@ -11590,6 +11622,378 @@ void GSDeviceVK::DirtyAfterRawDraws()
+ 	                 DIRTY_FLAG_VIEWPORT | DIRTY_FLAG_SCISSOR | DIRTY_FLAG_INDEX_BUFFER | DIRTY_FLAG_BLEND_CONSTANTS;
+ }
+ 
++// Builds one of the helper pipelines of halfsize.glsl. "ps_half_depth" writes a small depth buffer,
++// "ps_half_combine" lays the small colour layer over the picture.
++VkPipeline GSDeviceVK::CreateHalfSizePipeline(const char* entry_point, VkRenderPass rp, HalfSizeBlend blend, u32 rgb_mask)
++{
++	const bool depth = (std::strcmp(entry_point, "ps_half_depth") == 0);
++
++	if (m_half_size_source.empty())
++	{
++		std::optional<std::string> source = ReadShaderSource("shaders/vulkan/halfsize.glsl");
++		if (!source)
++		{
++			Console.Error("VK: Failed to read shaders/vulkan/halfsize.glsl.");
++			return VK_NULL_HANDLE;
++		}
++		m_half_size_source = std::move(*source);
++	}
++
++	// The combine pass draws without a vertex buffer: it can run at a moment when none may be uploaded.
++	VkShaderModule vs = GetUtilityVertexShader(m_half_size_source, depth ? nullptr : "vs_half_combine");
++	VkShaderModule ps = GetUtilityFragmentShader(m_half_size_source, entry_point); // also defines entry_point
++	ScopedGuard guard([this, &vs, &ps]() {
++		if (vs != VK_NULL_HANDLE)
++			vkDestroyShaderModule(m_device, vs, nullptr);
++		if (ps != VK_NULL_HANDLE)
++			vkDestroyShaderModule(m_device, ps, nullptr);
++	});
++	if (vs == VK_NULL_HANDLE || ps == VK_NULL_HANDLE || rp == VK_NULL_HANDLE)
++		return VK_NULL_HANDLE;
++
++	Vulkan::GraphicsPipelineBuilder gpb;
++	SetPipelineProvokingVertex(m_features, gpb);
++	if (depth)
++		AddUtilityVertexAttributes(gpb);
++	else
++		gpb.SetPrimitiveTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
++	gpb.SetPipelineLayout(m_utility_pipeline_layout);
++	AddCachedDynamicState(gpb);
++	gpb.SetNoCullRasterizationState();
++	gpb.SetVertexShader(vs);
++	gpb.SetFragmentShader(ps);
++	gpb.SetRenderPass(rp, 0);
++	gpb.SetNoStencilState();
++	if (depth)
++	{
++		gpb.SetDepthState(true, true, VK_COMPARE_OP_ALWAYS);
++		gpb.SetNoBlendingState();
++	}
++	else
++	{
++		// Mix: layer + picture * visible. Add: picture + layer. Subtract: picture - layer.
++		// The picture's alpha channel is left as it is.
++		gpb.SetNoDepthTestState();
++		gpb.SetBlendAttachment(0, true, VK_BLEND_FACTOR_ONE,
++			(blend == HalfSizeBlend::Mix) ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_ONE,
++			(blend == HalfSizeBlend::Subtract) ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD,
++			VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, rgb_mask);
++	}
++
++	const VkPipeline pipeline = gpb.Create(m_device, g_vulkan_shader_cache->GetPipelineCache(true), false);
++	if (pipeline != VK_NULL_HANDLE)
++		Vulkan::SetObjectName(m_device, pipeline, "Half size %s pipeline", depth ? "depth" : "combine");
++	return pipeline;
++}
++
++VkPipeline GSDeviceVK::GetHalfSizeDepthPipeline(bool stencil)
++{
++	VkPipeline& slot = m_half_depth_pipelines[stencil];
++	if (slot == VK_NULL_HANDLE)
++	{
++		slot = CreateHalfSizePipeline("ps_half_depth",
++			stencil ? m_utility_depth_s8_render_pass_load : m_utility_depth_render_pass_load, HalfSizeBlend::Mix, 0);
++	}
++	return slot;
++}
++
++VkPipeline GSDeviceVK::GetHalfSizeCombinePipeline(HalfSizeBlend blend, u32 rgb_mask)
++{
++	VkPipeline& slot = m_half_combine_pipelines[static_cast<u32>(blend)][rgb_mask];
++	if (slot == VK_NULL_HANDLE)
++		slot = CreateHalfSizePipeline("ps_half_combine", m_utility_color_render_pass_load, blend, rgb_mask);
++	return slot;
++}
++
++// A draw can go through a small layer if each of its pixels does "new = own + old * factor" (or "old - own"),
++// where own and factor do not depend on the old picture, and nothing else needs the full-size result.
++bool GSDeviceVK::CanDrawAtHalfSize(const GSHWDrawConfig& config, HalfSizeBlend* blend) const
++{
++	if (!config.rt || !config.ds || config.rt->GetSize() != config.ds->GetSize() ||
++		config.rt->GetFormat() != GSTexture::Format::Color || config.tex == config.rt || config.tex == config.ds ||
++		config.pal == config.rt || config.pal == config.ds ||
++		config.topology != GSHWDrawConfig::Topology::Triangle)
++	{
++		return false;
++	}
++
++	// No reading of the picture being drawn, and no extra passes.
++	if (config.require_one_barrier || config.require_full_barrier || config.tex_hazard != GSHWDrawConfig::TEX_HAZARD_NONE ||
++		config.road.clone_rt || config.road.rt_loop || config.road.depth_loop || config.road.depth_read ||
++		config.IsFeedbackLoopRT(config.ps) || config.IsFeedbackLoopDepth(config.ps) || config.raster_order ||
++		config.depth.zwe || config.ds_scratch || config.destination_alpha != GSHWDrawConfig::DestinationAlphaMode::Off ||
++		config.date_copy != GSAlphaBitLogicOp::NoDateCopy || config.colormask.logic_op != GSAlphaBitLogicOp::Off ||
++		config.stencil_counter.enable || config.colclip_mode != GSHWDrawConfig::ColClipMode::NoModify ||
++		config.colclip_native_scale > 1.0f || g_gs_device->GetColorClipTexture() || config.alpha_second_pass.enable ||
++		config.blend_multi_pass.enable)
++	{
++		return false;
++	}
++
++	// Pixel shader modes which depend on exact pixel positions, or give each colour its own blend factor.
++	const GSHWDrawConfig::PSSelector& ps = config.ps;
++	if (ps.HasColorROV() || ps.HasDepthROV() || ps.tex_is_fb || ps.shuffle || ps.scanmsk || ps.dither || ps.pabe ||
++		ps.blend_hw || ps.fbmask || ps.date || ps.colclip || ps.colclip_hw || ps.no_color || ps.channel ||
++		ps.stencil_counter || ps.aa1 != GSShader::PS_AA1::NONE || ps.native_texel_grid || ps.urban_chaos_hle ||
++		ps.tales_of_abyss_hle || ps.afail == GSShader::PS_AFAIL::RGB_ONLY_DSB)
++	{
++		return false;
++	}
++
++	const GSHWDrawConfig::BlendState& bs = config.blend;
++	const auto reads_target = [](u32 factor) {
++		return factor == DST_COLOR || factor == INV_DST_COLOR || factor == DST_ALPHA || factor == INV_DST_ALPHA;
++	};
++	if (!bs.enable || reads_target(bs.src_factor) || (config.colormask.wrgba & 7) == 0)
++		return false;
++
++	if (bs.dst_factor == CONST_ONE && bs.op == OP_ADD)
++		*blend = HalfSizeBlend::Add;
++	else if (bs.dst_factor == CONST_ONE && bs.op == OP_REV_SUBTRACT)
++		*blend = HalfSizeBlend::Subtract;
++	else if (bs.op == OP_ADD && (bs.dst_factor == SRC1_COLOR || bs.dst_factor == INV_SRC1_COLOR ||
++									bs.dst_factor == SRC_ALPHA || bs.dst_factor == INV_SRC_ALPHA ||
++									bs.dst_factor == SRC1_ALPHA || bs.dst_factor == INV_SRC1_ALPHA ||
++									bs.dst_factor == CONST_COLOR || bs.dst_factor == INV_CONST_COLOR))
++		*blend = HalfSizeBlend::Mix;
++	else
++		return false;
++
++	return true;
++}
++
++VkDescriptorSet GSDeviceVK::WriteHalfSizeDescriptorSet(GSTextureVK* layer)
++{
++	const VkDescriptorSet set = AllocateDescriptorSetFromFramePool(m_utility_ds_layout);
++	if (set == VK_NULL_HANDLE)
++		return VK_NULL_HANDLE;
++
++	Vulkan::DescriptorSetUpdateBuilder dsub;
++	dsub.AddCombinedImageSamplerDescriptorWrite(
++		set, 0, layer->GetView(), m_linear_sampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++	dsub.Update(m_device);
++	return set;
++}
++
++// Makes an empty half-size layer for a picture, and the small depth buffer its draws are tested against.
++bool GSDeviceVK::OpenHalfSizeBatch(GSTextureVK* rt, GSTextureVK* ds, VkPipeline combine_pipeline)
++{
++	// Both pictures must hold their real contents before they are used.
++	rt->CommitClear();
++	ds->CommitClear();
++	if (rt->GetState() != GSTexture::State::Dirty || ds->GetState() != GSTexture::State::Dirty)
++		return false;
++
++	const GSVector2i full = rt->GetSize();
++	const GSVector2i half((full.x + 1) / 2, (full.y + 1) / 2);
++
++	HalfSizeBatch batch;
++	batch.rt = rt;
++	batch.ds = ds;
++	batch.combine = combine_pipeline;
++	batch.layer = static_cast<GSTextureVK*>(CreateRenderTarget(half, GSTexture::Format::ColorClip, false));
++	batch.depth = static_cast<GSTextureVK*>(CreateDepthStencil(half, false));
++	const VkPipeline depth_pipeline = batch.depth ? GetHalfSizeDepthPipeline(IsStencilSlot(batch.depth)) : VK_NULL_HANDLE;
++	if (batch.layer && depth_pipeline != VK_NULL_HANDLE && !m_use_push_descriptors)
++	{
++		batch.set = WriteHalfSizeDescriptorSet(batch.layer);
++		batch.set_fence = GetCurrentFenceCounter();
++	}
++
++	if (!batch.layer || depth_pipeline == VK_NULL_HANDLE || (!m_use_push_descriptors && batch.set == VK_NULL_HANDLE))
++	{
++		if (batch.layer)
++			Recycle(batch.layer);
++		if (batch.depth)
++			Recycle(batch.depth);
++		return false;
++	}
++
++	// The small copy covers the whole depth buffer, as later draws may reach anywhere.
++	DoStretchRect(ds, GSVector4(0.0f, 0.0f, 1.0f, 1.0f), batch.depth, GSVector4(GSVector4i::loadh(half)),
++		depth_pipeline, Nearest, true);
++	EndRenderPass();
++
++	// Left like this, the picture cannot be used as a source without first ending the layer's render pass.
++	rt->TransitionToLayout(GSTextureVK::Layout::ColorAttachment);
++
++	// The layer starts black, with all of the picture behind still visible (alpha one).
++	ClearRenderTarget(batch.layer, 0xFF000000u);
++
++	m_half_batch = batch;
++	m_half_layer_open = true;
++	return true;
++}
++
++// Lays the open layer over its picture. Called when the layer's render pass has just ended, possibly in the
++// middle of setting up something else, so it records its own commands and leaves the cached bindings alone.
++void GSDeviceVK::CloseHalfSizeBatch()
++{
++	HalfSizeBatch batch = std::exchange(m_half_batch, {});
++	m_half_layer_open = false;
++
++	// A layer which still waits for its clear was never drawn to.
++	if (batch.layer->GetState() == GSTexture::State::Dirty && !batch.area.rempty())
++	{
++		if (m_emitter)
++			m_emitter->RecordOpen();
++
++		batch.layer->TransitionToLayout(GSTextureVK::Layout::ShaderReadOnly);
++		batch.layer->SetUseFenceCounter(GetCurrentFenceCounter());
++		batch.rt->TransitionToLayout(GSTextureVK::Layout::ColorAttachment);
++		batch.rt->SetUseFenceCounter(GetCurrentFenceCounter());
++
++		// A set belongs to the command buffer it was made for. Submitting in between means making it again.
++		if (!m_use_push_descriptors && batch.set_fence != GetCurrentFenceCounter())
++			batch.set = WriteHalfSizeDescriptorSet(batch.layer);
++
++		// The picture's state is not touched: a clear asked for since the layer was opened still happens later.
++		const VkFramebuffer fb = batch.rt->GetFramebuffer(false);
++		if (fb != VK_NULL_HANDLE && (m_use_push_descriptors || batch.set != VK_NULL_HANDLE))
++		{
++			const VkCommandBuffer cmdbuf = GetCurrentCommandBuffer();
++			const u32 width = static_cast<u32>(batch.rt->GetWidth());
++			const u32 height = static_cast<u32>(batch.rt->GetHeight());
++
++			VkRenderPassBeginInfo begin_info = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
++			begin_info.renderPass = m_utility_color_render_pass_load;
++			begin_info.framebuffer = fb;
++			begin_info.renderArea.extent = {width, height};
++			vkCmdBeginRenderPass(cmdbuf, &begin_info, VK_SUBPASS_CONTENTS_INLINE);
++			vkCmdBindPipeline(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, batch.combine);
++
++			if (m_use_push_descriptors)
++			{
++				Vulkan::DescriptorSetUpdateBuilder dsub;
++				dsub.AddCombinedImageSamplerDescriptorWrite(
++					VK_NULL_HANDLE, 0, batch.layer->GetView(), m_linear_sampler, batch.layer->GetVkLayout());
++				dsub.PushUpdate(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, m_utility_pipeline_layout, 0, false);
++			}
++			else
++			{
++				vkCmdBindDescriptorSets(
++					cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, m_utility_pipeline_layout, 0, 1, &batch.set, 0, nullptr);
++			}
++
++			const VkViewport viewport = {0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
++			vkCmdSetViewport(cmdbuf, 0, 1, &viewport);
++			const VkRect2D scissor = {{batch.area.x, batch.area.y},
++				{static_cast<u32>(batch.area.width()), static_cast<u32>(batch.area.height())}};
++			vkCmdSetScissor(cmdbuf, 0, 1, &scissor);
++
++			vkCmdDraw(cmdbuf, 3, 1, 0, 0);
++			vkCmdEndRenderPass(cmdbuf);
++
++			// Counted as the pass it is, and as a write to the picture from outside the draws.
++			m_command_buffer_render_passes++;
++			m_render_passes_since_submit++;
++			m_render_pass_serial++;
++			CountRenderPassArea(GSVector4i(0, 0, static_cast<int>(width), static_cast<int>(height)));
++			g_perfmon.Put(GSPerfMon::RenderPasses, 1);
++			g_perfmon.Put(GSPerfMon::TextureCopies, 1);
++			if (m_run_snapshot.tex && m_run_snapshot.rt == batch.rt)
++				m_run_snapshot.stale = 0xFF;
++
++			// Everything bound above has to be bound again by whoever draws next.
++			m_current_pipeline_layout = PipelineLayout::Undefined;
++			m_dirty_flags |= DIRTY_BASE_STATE | DIRTY_FLAG_UTILITY_TEXTURE;
++		}
++		else
++		{
++			Console.Error("VK: Could not lay a half size effect on the picture.");
++		}
++	}
++
++	Recycle(batch.layer);
++	Recycle(batch.depth);
++}
++
++void GSDeviceVK::DoCloseHalfSizeLayer()
++{
++	// Ending the layer's render pass lays it down. With no pass open it has to be asked for.
++	m_half_batch.hold = false;
++	EndRenderPass();
++	if (m_half_batch.rt)
++		CloseHalfSizeBatch();
++}
++
++void GSDeviceVK::DoCloseHalfSizeLayerFor(const GSTexture* tex)
++{
++	if (tex == m_half_batch.rt || tex == m_half_batch.ds)
++		DoCloseHalfSizeLayer();
++}
++
++bool GSDeviceVK::DoRenderHWHalfSize(const GSHWDrawConfig& config, bool open_new)
++{
++	HalfSizeBlend blend;
++	if (m_half_size_failed || !CanDrawAtHalfSize(config, &blend))
++		return false;
++
++	const VkPipeline combine_pipeline = GetHalfSizeCombinePipeline(blend, config.colormask.wrgba & 7);
++	if (combine_pipeline == VK_NULL_HANDLE || GetHalfSizeDepthPipeline(false) == VK_NULL_HANDLE)
++	{
++		// Do not try to build them again for every draw.
++		Console.Error("VK: Half size effects are not available, drawing them at normal size.");
++		m_half_size_failed = true;
++		return false;
++	}
++
++	const GSVector2i full = config.rt->GetSize();
++	const GSVector2i half((full.x + 1) / 2, (full.y + 1) / 2);
++	const GSVector4i area = config.drawarea.rintersect(GSVector4i::loadh(full));
++	if (area.rempty())
++		return false;
++
++	// The open layer can take this draw if it would be laid back in the same way, and neither picture has been
++	// cleared or discarded since it was opened. Any other change to them would have closed it.
++	const bool join = m_half_batch.rt == config.rt && m_half_batch.ds == config.ds &&
++	                  m_half_batch.combine == combine_pipeline && config.rt->GetState() == GSTexture::State::Dirty &&
++	                  config.ds->GetState() == GSTexture::State::Dirty;
++	if (!join)
++	{
++		if (!open_new)
++			return false;
++
++		CloseHalfSizeLayer(); // one which does not match
++		EndRenderPass();
++		if (!OpenHalfSizeBatch(static_cast<GSTextureVK*>(config.rt), static_cast<GSTextureVK*>(config.ds), combine_pipeline))
++			return false;
++	}
++
++	// The small-picture rectangle covering a rectangle of the full picture.
++	const auto shrink = [&](const GSVector4i& r) {
++		return GSVector4i(r.x * half.x / full.x, r.y * half.y / full.y,
++			(r.z * half.x + full.x - 1) / full.x, (r.w * half.y + full.y - 1) / full.y)
++		    .rintersect(GSVector4i::loadh(half));
++	};
++
++	GL_PUSH("VK: Half size effect {%d,%d %dx%d}", area.x, area.y, area.width(), area.height());
++
++	GSHWDrawConfig draw = config;
++	draw.rt = m_half_batch.layer;
++	draw.ds = m_half_batch.depth;
++	draw.scissor = shrink(config.scissor);
++	draw.drawarea = shrink(area);
++	draw.colormask.wrgba = 0xf;
++	if (blend == HalfSizeBlend::Subtract)
++		draw.blend.op = OP_ADD; // gather what will be taken away
++	draw.blend.src_factor_alpha = CONST_ZERO;
++	draw.blend.dst_factor_alpha = (blend == HalfSizeBlend::Mix) ? draw.blend.dst_factor : static_cast<u8>(CONST_ONE);
++
++	m_half_batch.area = m_half_batch.area.rempty() ? area : m_half_batch.area.runion(area);
++
++	// Binding the draw's textures may end the render pass, which changes neither picture.
++	m_half_batch.hold = true;
++	DoRenderHW(draw);
++	m_half_batch.hold = false;
++
++	// It is the end of a render pass which brings us back to lay the layer down. Do it now if there is none.
++	if (!InRenderPass())
++		CloseHalfSizeBatch();
++
++	return true;
++}
++
+ void GSDeviceVK::UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelector& pipe)
+ {
+ 	pipe.vs.key = config.vs.key;
+@@ -11603,6 +12007,7 @@ void GSDeviceVK::UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelect
+ 	pipe.rt = config.rt != nullptr && !config.ps.HasColorROV();
+ 	pipe.ds = config.ds != nullptr && !config.ps.HasDepthROV();
+ 	SetDepthStencilSlot(pipe, m_features.stencil_on_request && pipe.ds && static_cast<GSTextureVK*>(config.ds)->HasStencilAspect());
++	SetWideRT(pipe, pipe.rt && config.rt->GetFormat() == GSTexture::Format::ColorClip && !config.ps.colclip_hw);
+ 	pipe.line_width = config.line_expand;
+ 	// Set from the read, not from the barrier request: the ordered roads drop a reader's barriers
+ 	// and the read is still in the pass.
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+index a62a07f..2dacd5a 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+@@ -633,6 +633,15 @@ public:
+ 		p.key = (p.key & ~TFX_KEY_DS_STENCIL) | (stencil ? TFX_KEY_DS_STENCIL : 0u);
+ 	}
+ 
++	/// A colour target in the ColorClip format drawn without the shader's colclip mode (the half-size layer) needs
++	/// that format's render pass. The bit above TFX_KEY_DS_STENCIL.
++	static constexpr u32 TFX_KEY_WIDE_RT = 1u << 12;
++	static __fi bool IsWideRT(const PipelineSelector& p) { return (p.key & TFX_KEY_WIDE_RT) != 0; }
++	static __fi void SetWideRT(PipelineSelector& p, bool wide)
++	{
++		p.key = (p.key & ~TFX_KEY_WIDE_RT) | (wide ? TFX_KEY_WIDE_RT : 0u);
++	}
++
+ 	struct PipelineSelectorHash
+ 	{
+ 		std::size_t operator()(const PipelineSelector& e) const noexcept
+@@ -812,6 +821,36 @@ private:
+ 	VkPipelineLayout m_sgsr_pipeline_layout = VK_NULL_HANDLE;
+ 	/// One per variant: plain and edge-direction. Still one pass each.
+ 	std::array<VkPipeline, NUM_SGSR_PIPELINES> m_sgsr_pipelines = {};
++
++	/// How a half-size layer is put back on the picture.
++	enum class HalfSizeBlend : u8
++	{
++		Mix,
++		Add,
++		Subtract,
++		Count
++	};
++	std::string m_half_size_source;
++	bool m_half_size_failed = false;
++	std::array<VkPipeline, 2> m_half_depth_pipelines = {}; // [depth with stencil]
++	std::array<std::array<VkPipeline, 8>, static_cast<u32>(HalfSizeBlend::Count)> m_half_combine_pipelines = {}; // [blend][rgb mask]
++
++	/// An open half-size layer. While it is open, the render pass in progress is the one drawing into it, so
++	/// whatever else is to be recorded has to end that pass first, and that is when the layer is laid back.
++	struct HalfSizeBatch
++	{
++		GSTextureVK* rt = nullptr; ///< The picture the layer belongs to. Null while no layer is open.
++		GSTextureVK* ds = nullptr; ///< The depth buffer its small copy was made from.
++		GSTextureVK* layer = nullptr;
++		GSTextureVK* depth = nullptr;
++		VkPipeline combine = VK_NULL_HANDLE; ///< Fixes how, and into which colour channels, it is laid back.
++		/// What names the layer to the combine pass without push descriptors, and the command buffer it was made for.
++		VkDescriptorSet set = VK_NULL_HANDLE;
++		u64 set_fence = 0;
++		GSVector4i area = GSVector4i::zero(); ///< The part of the picture drawn to so far.
++		bool hold = false; ///< Stay open although the render pass ends, as it is about to start again.
++	};
++	HalfSizeBatch m_half_batch;
+ 	VkPipeline m_imgui_pipeline = VK_NULL_HANDLE;
+ 
+ 	GSHWDrawConfig::VSConstantBuffer m_vs_cb_cache;
+@@ -1087,6 +1126,16 @@ public:
+ 	void RowsDrop() override;
+ 	bool RowsOpen() const override;
+ 	void RowsOtherDraw() override;
++	bool DoRenderHWHalfSize(const GSHWDrawConfig& config, bool open_new) override;
++	void DoCloseHalfSizeLayer() override;
++	void DoCloseHalfSizeLayerFor(const GSTexture* tex) override;
++	bool CanDrawAtHalfSize(const GSHWDrawConfig& config, HalfSizeBlend* blend) const;
++	bool OpenHalfSizeBatch(GSTextureVK* rt, GSTextureVK* ds, VkPipeline combine_pipeline);
++	void CloseHalfSizeBatch();
++	VkDescriptorSet WriteHalfSizeDescriptorSet(GSTextureVK* layer);
++	VkPipeline GetHalfSizeDepthPipeline(bool stencil);
++	VkPipeline GetHalfSizeCombinePipeline(HalfSizeBlend blend, u32 rgb_mask);
++	VkPipeline CreateHalfSizePipeline(const char* entry_point, VkRenderPass rp, HalfSizeBlend blend, u32 rgb_mask);
+ 	/// Whether the run program can draw this plain row, and its classification.
+ 	bool RowFitsRunProgram(const GSHWDrawConfig& config, GSRunsPolicy::Draw& d);
+ 	/// RowIsPlain, asked once a row while the pass and the command buffer stay the same.
+diff --git a/pcsx2/Pcsx2Config.cpp b/pcsx2/Pcsx2Config.cpp
+index 712324e..6d4ffc3 100644
+--- a/pcsx2/Pcsx2Config.cpp
++++ b/pcsx2/Pcsx2Config.cpp
+@@ -920,6 +920,9 @@ bool Pcsx2Config::GSOptions::OptionsAreEqual(const GSOptions& right) const
+ 		OpEqu(MoveHandlerFunctionId) &&
+ 		OpEqu(SkipDrawEnd) &&
+ 		OpEqu(SkipDrawStart) &&
++		OpEqu(HeavyGlowEffects) &&
++		OpEqu(HeavyCloudyEffects) &&
++		OpEqu(HeavyEffectLimit) &&
+ 
+ 		OpEqu(UserHacks_AutoFlush) &&
+ 		OpEqu(UserHacks_HalfPixelOffset) &&
+@@ -1119,6 +1122,12 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
+ 	// Bit per GSUserHackOverride. Written by the frontend when someone changes one hack
+ 	// on purpose, not something to hand-edit.
+ 	SettingsWrapEntryEx(UserHackOverrides, "UserHackOverrides");
++	SettingsWrapIntEnumEx(HeavyGlowEffects, "HeavyGlowEffects");
++	SettingsWrapIntEnumEx(HeavyCloudyEffects, "HeavyCloudyEffects");
++	HeavyGlowEffects = std::min(HeavyGlowEffects, GSHeavyEffectMode::Skip);
++	HeavyCloudyEffects = std::min(HeavyCloudyEffects, GSHeavyEffectMode::Skip);
++	SettingsWrapBitfieldEx(HeavyEffectLimit, "HeavyEffectLimit");
++	HeavyEffectLimit = std::clamp(HeavyEffectLimit, 1, 100);
+ 	SettingsWrapBitBoolEx(UserHacks_AlignSpriteX, "UserHacks_align_sprite_X");
+ 	SettingsWrapIntEnumEx(UserHacks_AutoFlush, "UserHacks_AutoFlushLevel");
+ 	SettingsWrapBitBoolEx(UserHacks_CPUFBConversion, "UserHacks_CPU_FB_Conversion");
+-- 
+2.43.0
+
