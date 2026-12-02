@@ -1,0 +1,4076 @@
+From b66bde788224a6a513a0b27c0adee0098704406d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 04:49:13 +0600
+Subject: [PATCH] AetherSX2 front-end bridge: hooks in the core, JNI bridge,
+ extra Java classes
+
+The core gains optional hooks (common/A07Hooks.h) that stay null unless a front end sets them.
+platforms/aether holds the bridge that lets AetherSX2's own screens drive this core: settings,
+controllers, game list, start/stop, save states, cards, BIOS, USB and achievements.
+Built only when A07_AETHER_BRIDGE is set.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01B2oSmH8J37VfuAUHDyui4h
+---
+ common/A07Hooks.h                             |  39 +
+ common/FileSystem.cpp                         |  10 +-
+ pcsx2/VMManager.cpp                           |  12 +
+ platforms/aether/build-dex-sources.sh         |  16 +
+ platforms/aether/cpp/a07_app.cpp              | 751 +++++++++++++++++
+ platforms/aether/cpp/a07_bridge.h             | 160 ++++
+ platforms/aether/cpp/a07_gamelist.cpp         | 264 ++++++
+ platforms/aether/cpp/a07_input.cpp            | 692 ++++++++++++++++
+ platforms/aether/cpp/a07_jni.cpp              | 199 +++++
+ platforms/aether/cpp/a07_native.cpp           | 784 ++++++++++++++++++
+ platforms/aether/cpp/a07_settings.cpp         | 328 ++++++++
+ platforms/aether/java/a07/bridge/Bridge.java  | 399 +++++++++
+ .../java/kr/co/iefriends/pcsx2/NativeApp.java |  98 +++
+ .../xyz/aethersx2/android/FileHelper.java     |  22 +
+ .../xyz/aethersx2/android/NativeLibrary.java  |  12 +
+ .../android/app/src/main/cpp/CMakeLists.txt   |  21 +
+ .../android/app/src/main/cpp/native-lib.cpp   |  24 +-
+ 17 files changed, 3828 insertions(+), 3 deletions(-)
+ create mode 100644 common/A07Hooks.h
+ create mode 100755 platforms/aether/build-dex-sources.sh
+ create mode 100644 platforms/aether/cpp/a07_app.cpp
+ create mode 100644 platforms/aether/cpp/a07_bridge.h
+ create mode 100644 platforms/aether/cpp/a07_gamelist.cpp
+ create mode 100644 platforms/aether/cpp/a07_input.cpp
+ create mode 100644 platforms/aether/cpp/a07_jni.cpp
+ create mode 100644 platforms/aether/cpp/a07_native.cpp
+ create mode 100644 platforms/aether/cpp/a07_settings.cpp
+ create mode 100644 platforms/aether/java/a07/bridge/Bridge.java
+ create mode 100644 platforms/aether/java/kr/co/iefriends/pcsx2/NativeApp.java
+ create mode 100644 platforms/aether/stubs/xyz/aethersx2/android/FileHelper.java
+ create mode 100644 platforms/aether/stubs/xyz/aethersx2/android/NativeLibrary.java
+
+diff --git a/common/A07Hooks.h b/common/A07Hooks.h
+new file mode 100644
+index 0000000..90a23b2
+--- /dev/null
++++ b/common/A07Hooks.h
+@@ -0,0 +1,39 @@
++// SPDX-FileCopyrightText: 2026 A07 port
++// SPDX-License-Identifier: GPL-3.0+
++
++// Optional extension points for a front end that drives this core through its own Java screens.
++// Every pointer is null unless such a front end sets it, and the core then behaves as before.
++
++#pragma once
++
++#include "common/FileSystem.h"
++#include "common/Pcsx2Defs.h"
++
++#include <string>
++
++class SettingsInterface;
++
++struct A07Hooks
++{
++	/// Path of the settings file of the game with this CRC. Empty: use the core's own place.
++	std::string (*game_settings_path)(u32 crc);
++
++	/// A game settings file was just read; the front end may translate what it holds.
++	void (*game_settings_loaded)(SettingsInterface& si);
++
++	/// Lists a folder the core cannot walk itself. Returns false if it does not handle this path.
++	bool (*find_files)(const char* path, u32 flags, FileSystem::FindResultsArray* results);
++
++	void (*vm_starting)();
++	void (*vm_started)();
++	void (*game_changed)(const std::string& path, const std::string& serial, const std::string& title, u32 crc);
++	void (*error_message)(const std::string& title, const std::string& message);
++
++	/// Save state to load while starting (empty: none).
++	std::string (*boot_save_state)();
++
++	/// Whether stopping the game should first write a resume save state.
++	bool (*save_resume_on_stop)();
++};
++
++extern A07Hooks g_a07_hooks;
+diff --git a/common/FileSystem.cpp b/common/FileSystem.cpp
+index c7df1d2..65f27cb 100644
+--- a/common/FileSystem.cpp
++++ b/common/FileSystem.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "FileSystem.h"
+ #include "HostVFS.h"
++#include "A07Hooks.h"
+ #include "Error.h"
+ #include "Path.h"
+ #include "Assertions.h"
+@@ -28,6 +29,8 @@
+ #include <sys/sysctl.h>
+ #endif
+ 
++A07Hooks g_a07_hooks = {};
++
+ #if defined(_WIN32)
+ #include "common/RedtapeWindows.h"
+ #include <io.h>
+@@ -2509,10 +2512,15 @@ bool FileSystem::FindFiles(const char* path, const char* pattern, u32 flags, Fin
+ 	if (!(flags & FILESYSTEM_FIND_KEEP_ARRAY))
+ 		results->clear();
+ 
++	if (g_a07_hooks.find_files && g_a07_hooks.find_files(path, flags, results))
++	{
++		if (results->empty())
++			return false;
++	}
+ 	// The host's directory iterator, when it has one: a content:// tree cannot
+ 	// be walked with opendir(). Frontends that offer files but not directories
+ 	// leave opendir null, and those fall through to the OS below.
+-	if (HostVFS::IsInstalled() && HostVFS::GetOps()->opendir && HostVFS::GetOps()->readdir &&
++	else if (HostVFS::IsInstalled() && HostVFS::GetOps()->opendir && HostVFS::GetOps()->readdir &&
+ 		HostVFS::GetOps()->dirent_get_name && HostVFS::GetOps()->dirent_is_dir && HostVFS::GetOps()->closedir)
+ 	{
+ 		if (RecursiveFindFilesVFS(path, nullptr, nullptr, pattern, flags, results, cancel) == 0)
+diff --git a/pcsx2/VMManager.cpp b/pcsx2/VMManager.cpp
+index d003331..d4ec77d 100644
+--- a/pcsx2/VMManager.cpp
++++ b/pcsx2/VMManager.cpp
+@@ -59,6 +59,7 @@
+ #include "DEV9/ACRAM.h"
+ #include "DEV9/ACSRAM.h"
+ 
++#include "common/A07Hooks.h"
+ #include "common/ARCADE.h"
+ #include "common/Console.h"
+ #include "common/Error.h"
+@@ -1181,6 +1182,13 @@ std::string VMManager::GetGameSettingsPath(const std::string_view game_serial, u
+ 	if (!s_game_settings_override.empty())
+ 		return s_game_settings_override;
+ 
++	if (g_a07_hooks.game_settings_path)
++	{
++		std::string path = g_a07_hooks.game_settings_path(game_crc);
++		if (!path.empty())
++			return path;
++	}
++
+ 	std::string sanitized_serial(Path::SanitizeFileName(game_serial));
+ 
+ 	return game_serial.empty() ?
+@@ -1381,6 +1389,10 @@ bool VMManager::UpdateGameSettingsLayer()
+ 				Console.Error("Failed to parse game settings ini '%s'", new_interface->GetFileName().c_str());
+ 				new_interface.reset();
+ 			}
++			else if (g_a07_hooks.game_settings_loaded)
++			{
++				g_a07_hooks.game_settings_loaded(*new_interface);
++			}
+ 		}
+ 		else
+ 		{
+diff --git a/platforms/aether/build-dex-sources.sh b/platforms/aether/build-dex-sources.sh
+new file mode 100755
+index 0000000..2c63d67
+--- /dev/null
++++ b/platforms/aether/build-dex-sources.sh
+@@ -0,0 +1,16 @@
++#!/bin/sh
++# Collects the Java sources of the extra dex file into $1 (sources) and compiles them.
++# usage: build-dex-sources.sh <repo root> <work dir> <android.jar>
++set -eu
++root=$1; work=$2; androidjar=$3
++src="$work/src"; stubs="$work/stubs"; classes="$work/classes"
++rm -rf "$src" "$stubs" "$classes"; mkdir -p "$src" "$stubs" "$classes"
++tree="$root/platforms/android/app/src/main/java"
++cp -r "$root/platforms/aether/java/." "$src/"
++mkdir -p "$src/org/libsdl"; cp -r "$tree/org/libsdl/app" "$src/org/libsdl/"
++cp "$tree/kr/co/iefriends/pcsx2/HttpClient.java" "$tree/kr/co/iefriends/pcsx2/ContentChdFiles.java" "$src/kr/co/iefriends/pcsx2/"
++cp -r "$root/platforms/aether/stubs/." "$stubs/"
++find "$stubs" -name '*.java' > "$work/stubs.txt"
++find "$src" -name '*.java' > "$work/src.txt"
++javac -nowarn -encoding utf-8 -source 8 -target 8 -classpath "$androidjar" -d "$work/stubclasses" @"$work/stubs.txt"
++javac -nowarn -encoding utf-8 -source 8 -target 8 -classpath "$androidjar:$work/stubclasses" -d "$classes" @"$work/src.txt"
+diff --git a/platforms/aether/cpp/a07_app.cpp b/platforms/aether/cpp/a07_app.cpp
+new file mode 100644
+index 0000000..d3f629d
+--- /dev/null
++++ b/platforms/aether/cpp/a07_app.cpp
+@@ -0,0 +1,751 @@
++// SPDX-FileCopyrightText: 2026 A07 port
++// SPDX-License-Identifier: GPL-3.0+
++
++// Calls into the app's Java classes, and building the objects its screens expect.
++//
++// The app's classes are not ours, and the names of their constructor parameters are not known. So
++// for each data class we find out once, at run time, which constructor parameter feeds which
++// getter: build an object with one parameter set to a marker value and see which getter returns it.
++
++#include "a07_bridge.h"
++
++#include "common/Console.h"
++
++#include "Config.h"
++#include "GameList.h"
++#include "SIO/Memcard/MemoryCardFile.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cstring>
++#include <iterator>
++#include <mutex>
++
++namespace
++{
++	/// A Java data class with a calibrated constructor.
++	struct DataClass
++	{
++		jclass cls = nullptr;
++		jmethodID ctor = nullptr;
++		const char* kinds = ""; // one per constructor parameter: I int, J long, Z boolean, S String
++		std::vector<int> param_of_role;
++	};
++
++	struct Role
++	{
++		const char* getter;
++		const char* signature;
++		int default_param;
++	};
++
++	jobject s_context;
++	jclass s_library;
++	jclass s_bridge;
++	jclass s_string;
++
++	jmethodID s_get_data_directory;
++	jmethodID s_get_covers_directory;
++	jmethodID s_get_game_settings_path;
++	jmethodID s_get_input_profile_path;
++	jmethodID s_get_memory_card_path;
++	jmethodID s_get_save_state_directory;
++	jmethodID s_get_pnach_path;
++	jmethodID s_on_game_changed;
++	jmethodID s_on_vm_starting;
++	jmethodID s_on_vm_started;
++	jmethodID s_show_pause_menu;
++	jmethodID s_report_error;
++	jmethodID s_set_vibrator;
++	jmethodID s_set_managed_vibrators;
++	jmethodID s_object_to_string;
++
++	DataClass s_game_entry;
++	DataClass s_hotkey;
++	DataClass s_binding;
++	DataClass s_card;
++	DataClass s_achievement;
++	jclass s_setting_class;
++	jmethodID s_setting_ctor;
++
++	// Java ordinals for the core's enum values.
++	std::vector<int> s_region_ordinals;
++	std::vector<int> s_type_ordinals;
++	std::vector<int> s_rating_ordinals;
++
++	// Java constants, indexed by the core's enum values.
++	int s_setting_types[7];
++	int s_binding_types[9];
++	int s_card_types[3];
++	int s_card_file_types[6];
++	int s_vibration_caps[3];
++
++	std::string Simplify(std::string_view name)
++	{
++		std::string out;
++		for (const char c : name)
++		{
++			if (std::isalnum(static_cast<unsigned char>(c)))
++				out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
++		}
++		return out;
++	}
++
++	/// The names of a Java enum's constants, in ordinal order.
++	std::vector<std::string> EnumNames(JNIEnv* env, const char* class_name)
++	{
++		std::vector<std::string> names;
++		A07::LocalFrame frame(env, 64);
++		jclass cls = env->FindClass(class_name);
++		if (!cls)
++		{
++			A07::ClearException(env, class_name);
++			return names;
++		}
++		const std::string signature = std::string("()[L") + class_name + ";";
++		jmethodID values = A07::FindMethod(env, cls, "values", signature.c_str(), true);
++		jclass enum_class = env->FindClass("java/lang/Enum");
++		jmethodID name_method = A07::FindMethod(env, enum_class, "name", "()Ljava/lang/String;");
++		if (!values || !name_method)
++			return names;
++		jobjectArray array = static_cast<jobjectArray>(env->CallStaticObjectMethod(cls, values));
++		if (A07::ClearException(env, "values") || !array)
++			return names;
++		const jsize count = env->GetArrayLength(array);
++		for (jsize i = 0; i < count; i++)
++		{
++			jobject constant = env->GetObjectArrayElement(array, i);
++			jstring name = static_cast<jstring>(env->CallObjectMethod(constant, name_method));
++			names.push_back(A07::ToString(env, name));
++			env->DeleteLocalRef(name);
++			env->DeleteLocalRef(constant);
++		}
++		return names;
++	}
++
++	/// For each core value (by its name), the ordinal of the Java constant with the same name.
++	std::vector<int> MapOrdinals(const std::vector<std::string>& java_names, const char* const* core_names, size_t count,
++		const char* what)
++	{
++		std::vector<int> map(count, 0);
++		for (size_t i = 0; i < count; i++)
++		{
++			const std::string wanted = Simplify(core_names[i]);
++			int found = -1;
++			for (size_t j = 0; j < java_names.size() && found < 0; j++)
++			{
++				if (Simplify(java_names[j]) == wanted)
++					found = static_cast<int>(j);
++			}
++			if (found < 0)
++			{
++				found = java_names.empty() ? 0 : static_cast<int>(std::min(i, java_names.size() - 1));
++				Console.Warning("A07: no %s called %s in the app, using number %d", what, core_names[i], found);
++			}
++			map[i] = found;
++		}
++		return map;
++	}
++
++	bool Calibrate(JNIEnv* env, DataClass& dc, const char* class_name, const char* ctor_signature, const char* kinds,
++		const Role* roles, size_t role_count)
++	{
++		dc.cls = A07::FindGlobalClass(env, class_name);
++		dc.ctor = A07::FindMethod(env, dc.cls, "<init>", ctor_signature);
++		dc.kinds = kinds;
++		dc.param_of_role.assign(role_count, -1);
++		if (!dc.ctor)
++			return false;
++
++		jclass enum_class = env->FindClass("java/lang/Enum");
++		jmethodID ordinal = A07::FindMethod(env, enum_class, "ordinal", "()I");
++		env->DeleteLocalRef(enum_class);
++
++		const size_t params = std::strlen(kinds);
++		std::vector<jmethodID> getters;
++		for (size_t r = 0; r < role_count; r++)
++			getters.push_back(A07::FindMethod(env, dc.cls, roles[r].getter, roles[r].signature));
++
++		// What a getter returns, as text, so every kind compares the same way.
++		const auto read = [&](jobject object, size_t r) -> std::string {
++			const char* ret = std::strchr(roles[r].signature, ')') + 1;
++			std::string out = "?";
++			if (std::strcmp(ret, "I") == 0)
++				out = std::to_string(env->CallIntMethod(object, getters[r]));
++			else if (std::strcmp(ret, "J") == 0)
++				out = std::to_string(static_cast<long long>(env->CallLongMethod(object, getters[r])));
++			else if (std::strcmp(ret, "Z") == 0)
++				out = env->CallBooleanMethod(object, getters[r]) ? "1" : "0";
++			else if (std::strcmp(ret, "Ljava/lang/String;") == 0)
++			{
++				jstring value = static_cast<jstring>(env->CallObjectMethod(object, getters[r]));
++				if (!env->ExceptionCheck())
++					out = A07::ToString(env, value);
++			}
++			else
++			{
++				jobject value = env->CallObjectMethod(object, getters[r]);
++				if (!env->ExceptionCheck() && value && ordinal)
++					out = std::to_string(env->CallIntMethod(value, ordinal));
++			}
++			if (env->ExceptionCheck())
++			{
++				env->ExceptionClear();
++				out = "?";
++			}
++			return out;
++		};
++		const auto kind_of = [&](size_t r) -> char {
++			const char* ret = std::strchr(roles[r].signature, ')') + 1;
++			if (std::strcmp(ret, "J") == 0)
++				return 'J';
++			if (std::strcmp(ret, "Z") == 0)
++				return 'Z';
++			if (std::strcmp(ret, "Ljava/lang/String;") == 0)
++				return 'S';
++			return 'I'; // int, or an enum made from an int
++		};
++
++		// One object with plain values, then one per parameter with only that parameter marked.
++		const auto build = [&](int marked) -> jobject {
++			std::vector<jvalue> args(params);
++			for (size_t p = 0; p < params; p++)
++			{
++				const bool mark = static_cast<int>(p) == marked;
++				args[p].j = 0;
++				if (kinds[p] == 'I')
++					args[p].i = mark ? 1 : 0;
++				else if (kinds[p] == 'J')
++					args[p].j = mark ? 7777 : 0;
++				else if (kinds[p] == 'Z')
++					args[p].z = mark ? JNI_TRUE : JNI_FALSE;
++				else
++					args[p].l = A07::ToJString(env, mark ? std::string("marked") : "plain" + std::to_string(p));
++			}
++			jobject object = env->NewObjectA(dc.cls, dc.ctor, args.data());
++			if (env->ExceptionCheck())
++			{
++				env->ExceptionClear();
++				return nullptr;
++			}
++			return object;
++		};
++
++		for (size_t p = 0; p < params; p++)
++		{
++			A07::LocalFrame frame(env, 96);
++			jobject plain = build(-1);
++			jobject marked = build(static_cast<int>(p));
++			if (!plain || !marked)
++				continue;
++			for (size_t r = 0; r < role_count; r++)
++			{
++				if (!getters[r] || kind_of(r) != kinds[p] || dc.param_of_role[r] >= 0)
++					continue;
++				const std::string expected = kinds[p] == 'J' ? "7777" : kinds[p] == 'S' ? "marked" : "1";
++				const std::string with_mark = read(marked, r);
++				if (with_mark == expected && read(plain, r) != expected)
++					dc.param_of_role[r] = static_cast<int>(p);
++			}
++		}
++
++		// Anything not found keeps its expected place; if that collides, use the expected places.
++		std::vector<bool> used(params, false);
++		bool consistent = true;
++		for (size_t r = 0; r < role_count; r++)
++		{
++			if (dc.param_of_role[r] < 0)
++			{
++				Console.Warning("A07: %s.%s not matched to a constructor parameter", class_name, roles[r].getter);
++				dc.param_of_role[r] = roles[r].default_param;
++			}
++			const int p = dc.param_of_role[r];
++			consistent = consistent && !used[p];
++			used[p] = true;
++		}
++		if (!consistent)
++		{
++			Console.Warning("A07: unclear constructor of %s, assuming the usual order", class_name);
++			for (size_t r = 0; r < role_count; r++)
++				dc.param_of_role[r] = roles[r].default_param;
++		}
++		return true;
++	}
++
++	/// Builds an object from one value per role.
++	jobject Make(JNIEnv* env, const DataClass& dc, const std::vector<jvalue>& by_role)
++	{
++		if (!dc.ctor)
++			return nullptr;
++		std::vector<jvalue> args(std::strlen(dc.kinds));
++		for (jvalue& arg : args)
++			arg.j = 0;
++		for (size_t r = 0; r < by_role.size() && r < dc.param_of_role.size(); r++)
++			args[dc.param_of_role[r]] = by_role[r];
++		jobject object = env->NewObjectA(dc.cls, dc.ctor, args.data());
++		if (A07::ClearException(env, "new data object"))
++			return nullptr;
++		return object;
++	}
++
++	jvalue I(s64 value)
++	{
++		jvalue v;
++		v.j = 0;
++		v.i = static_cast<jint>(value);
++		return v;
++	}
++	jvalue J(s64 value)
++	{
++		jvalue v;
++		v.j = static_cast<jlong>(value);
++		return v;
++	}
++	jvalue Z(bool value)
++	{
++		jvalue v;
++		v.j = 0;
++		v.z = value ? JNI_TRUE : JNI_FALSE;
++		return v;
++	}
++	jvalue S(JNIEnv* env, std::string_view value)
++	{
++		jvalue v;
++		v.j = 0;
++		v.l = A07::ToJString(env, value);
++		return v;
++	}
++
++	std::string CallStringMethod(jmethodID method, const char* where, const jvalue* args)
++	{
++		JNIEnv* env = A07::Env();
++		if (!env || !method)
++			return {};
++		A07::LocalFrame frame(env);
++		jstring result = static_cast<jstring>(env->CallStaticObjectMethodA(s_library, method, args));
++		if (A07::ClearException(env, where))
++			return {};
++		return A07::ToString(env, result);
++	}
++
++	/// For the methods that return a java.nio.file.Path.
++	std::string CallPathMethod(jmethodID method, const char* where, const jvalue* args)
++	{
++		JNIEnv* env = A07::Env();
++		if (!env || !method || !s_object_to_string)
++			return {};
++		A07::LocalFrame frame(env);
++		jobject path = env->CallStaticObjectMethodA(s_library, method, args);
++		if (A07::ClearException(env, where) || !path)
++			return {};
++		jstring text = static_cast<jstring>(env->CallObjectMethod(path, s_object_to_string));
++		if (A07::ClearException(env, where))
++			return {};
++		return A07::ToString(env, text);
++	}
++
++	void CallVoid(jmethodID method, const char* where, const jvalue* args)
++	{
++		JNIEnv* env = A07::Env();
++		if (!env || !method)
++			return;
++		env->CallStaticVoidMethodA(s_library, method, args);
++		A07::ClearException(env, where);
++	}
++
++	void BindDataClasses(JNIEnv* env)
++	{
++		static constexpr Role game_roles[] = {
++			{"getRegion", "()Lxyz/aethersx2/android/GameListEntry$b;", 0},
++			{"getType", "()Lxyz/aethersx2/android/GameListEntry$c;", 1},
++			{"getPath", "()Ljava/lang/String;", 2},
++			{"getSerial", "()Ljava/lang/String;", 3},
++			{"getTitle", "()Ljava/lang/String;", 4},
++			{"getSize", "()J", 5},
++			{"getModifiedTime", "()J", 6},
++			{"getLastPlayed", "()J", 7},
++			{"getPlayedTime", "()J", 8},
++			{"getCRC", "()I", 9},
++			{"getCompatibilityRating", "()Lxyz/aethersx2/android/GameListEntry$a;", 10},
++			{"getCoverPath", "()Ljava/lang/String;", 11},
++		};
++		Calibrate(env, s_game_entry, "xyz/aethersx2/android/GameListEntry",
++			"(IILjava/lang/String;Ljava/lang/String;Ljava/lang/String;JJJJIILjava/lang/String;)V", "IISSSJJJJIIS",
++			game_roles, std::size(game_roles));
++
++		static constexpr Role hotkey_roles[] = {
++			{"getName", "()Ljava/lang/String;", 0},
++			{"getCategory", "()Ljava/lang/String;", 1},
++			{"getDisplayName", "()Ljava/lang/String;", 2},
++		};
++		Calibrate(env, s_hotkey, "xyz/aethersx2/android/HotkeyInfo",
++			"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", "SSS", hotkey_roles, std::size(hotkey_roles));
++
++		static constexpr Role binding_roles[] = {
++			{"getName", "()Ljava/lang/String;", 0},
++			{"getDisplayName", "()Ljava/lang/String;", 1},
++			{"getType", "()I", 2},
++			{"getBindIndex", "()I", 3},
++			{"getGenericBinding", "()I", 4},
++		};
++		Calibrate(env, s_binding, "xyz/aethersx2/android/InputBindingInfo",
++			"(Ljava/lang/String;Ljava/lang/String;III)V", "SSIII", binding_roles, std::size(binding_roles));
++
++		static constexpr Role card_roles[] = {
++			{"getName", "()Ljava/lang/String;", 0},
++			{"getPath", "()Ljava/lang/String;", 1},
++			{"getType", "()I", 2},
++			{"getFileType", "()I", 3},
++			{"getSize", "()I", 4},
++		};
++		Calibrate(env, s_card, "xyz/aethersx2/android/MemoryCardInfo", "(Ljava/lang/String;Ljava/lang/String;III)V",
++			"SSIII", card_roles, std::size(card_roles));
++
++		static constexpr Role achievement_roles[] = {
++			{"getId", "()I", 0},
++			{"getName", "()Ljava/lang/String;", 1},
++			{"getDescription", "()Ljava/lang/String;", 2},
++			{"getBadgePath", "()Ljava/lang/String;", 3},
++			{"getPoints", "()I", 4},
++			{"isLocked", "()Z", 5},
++		};
++		Calibrate(env, s_achievement, "xyz/aethersx2/android/Achievement",
++			"(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ)V", "ISSSIZ", achievement_roles,
++			std::size(achievement_roles));
++
++		// SettingInfo has no getters; its fields follow the core's own structure.
++		s_setting_class = A07::FindGlobalClass(env, "xyz/aethersx2/android/SettingInfo");
++		s_setting_ctor = A07::FindMethod(env, s_setting_class, "<init>",
++			"(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
++			"Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;F)V");
++	}
++
++	void BindConstants(JNIEnv* env)
++	{
++		static constexpr const char* setting_names[] = {"TYPE_BOOLEAN", "TYPE_INTEGER", "TYPE_INTEGER_LIST",
++			"TYPE_FLOAT", "TYPE_STRING", "TYPE_STRING_LIST", "TYPE_PATH"};
++		for (size_t i = 0; i < std::size(setting_names); i++)
++			s_setting_types[i] = A07::IntConstant(env, s_setting_class, setting_names[i], static_cast<int>(i));
++
++		static constexpr const char* binding_names[] = {"TYPE_UNKNOWN", "TYPE_BUTTON", "TYPE_AXIS", "TYPE_HALF_AXIS",
++			"TYPE_MOTOR", "TYPE_POINTER", "TYPE_KEYBOARD", "TYPE_DEVICE", "TYPE_MACRO"};
++		for (size_t i = 0; i < std::size(binding_names); i++)
++			s_binding_types[i] = A07::IntConstant(env, s_binding.cls, binding_names[i], static_cast<int>(i));
++
++		static constexpr const char* card_names[] = {"TYPE_EMPTY", "TYPE_FILE", "TYPE_FOLDER"};
++		for (size_t i = 0; i < std::size(card_names); i++)
++			s_card_types[i] = A07::IntConstant(env, s_card.cls, card_names[i], static_cast<int>(i));
++
++		static constexpr const char* file_names[] = {"FILE_TYPE_UNKNOWN", "FILE_TYPE_PS2_8MB", "FILE_TYPE_PS2_16MB",
++			"FILE_TYPE_PS2_32MB", "FILE_TYPE_PS2_64MB", "FILE_TYPE_PS1"};
++		for (size_t i = 0; i < std::size(file_names); i++)
++			s_card_file_types[i] = A07::IntConstant(env, s_card.cls, file_names[i], static_cast<int>(i));
++
++		static constexpr const char* vibration_names[] = {"PAD_VIBRATION_CAPABILITIES_NO_VIBRATION",
++			"PAD_VIBRATION_CAPABILITIES_LARGE_SMALL_MOTORS", "PAD_VIBRATION_CAPABILITIES_SINGLE_MOTOR"};
++		for (size_t i = 0; i < std::size(vibration_names); i++)
++			s_vibration_caps[i] = A07::IntConstant(env, s_library, vibration_names[i], static_cast<int>(i));
++
++		// In the order of GameList::Region.
++		static constexpr const char* regions[] = {"NTSC_B", "NTSC_C", "NTSC_HK", "NTSC_J", "NTSC_K", "NTSC_T",
++			"NTSC_U", "Other", "PAL_A", "PAL_AU", "PAL_AF", "PAL_BE", "PAL_E", "PAL_F", "PAL_FI", "PAL_G", "PAL_GR",
++			"PAL_I", "PAL_IN", "PAL_M", "PAL_NL", "PAL_NO", "PAL_P", "PAL_PL", "PAL_R", "PAL_S", "PAL_SC", "PAL_SW",
++			"PAL_SWI", "PAL_UK"};
++		static_assert(std::size(regions) == static_cast<size_t>(GameList::Region::Count));
++		s_region_ordinals = MapOrdinals(
++			EnumNames(env, "xyz/aethersx2/android/GameListEntry$b"), regions, std::size(regions), "region");
++
++		// In the order of GameList::EntryType; the app knows nothing of arcade games.
++		static constexpr const char* types[] = {"PS2Disc", "PS1Disc", "ELF", "Invalid", "PS2Disc"};
++		static_assert(std::size(types) == static_cast<size_t>(GameList::EntryType::Count));
++		s_type_ordinals =
++			MapOrdinals(EnumNames(env, "xyz/aethersx2/android/GameListEntry$c"), types, std::size(types), "game type");
++
++		static constexpr const char* ratings[] = {"Unknown", "Nothing", "Intro", "Menu", "InGame", "Playable", "Perfect"};
++		static_assert(std::size(ratings) == GameList::CompatibilityRatingCount);
++		s_rating_ordinals =
++			MapOrdinals(EnumNames(env, "xyz/aethersx2/android/GameListEntry$a"), ratings, std::size(ratings), "rating");
++	}
++} // namespace
++
++bool A07::App::Bind(JNIEnv* env, jobject context)
++{
++	static bool s_bound = false;
++	if (context)
++	{
++		if (s_context)
++			env->DeleteGlobalRef(s_context);
++		s_context = env->NewGlobalRef(context);
++	}
++	if (s_bound)
++		return true;
++
++	s_string = FindGlobalClass(env, "java/lang/String");
++	s_library = FindGlobalClass(env, "xyz/aethersx2/android/NativeLibrary");
++	s_bridge = FindGlobalClass(env, "a07/bridge/Bridge");
++	if (!s_string || !s_library || !s_bridge)
++		return false;
++
++	const auto method = [env](const char* name, const char* signature) {
++		return FindMethod(env, s_library, name, signature, true);
++	};
++	s_get_data_directory = method("getDataDirectory", "()Ljava/lang/String;");
++	s_get_covers_directory = method("getCoversDirectory", "()Ljava/lang/String;");
++	s_get_game_settings_path = method("getGameSettingsPath", "(I)Ljava/lang/String;");
++	s_get_input_profile_path = method("getInputProfilePath", "(Ljava/lang/String;)Ljava/lang/String;");
++	s_get_memory_card_path = method("getMemoryCardPath", "(Ljava/lang/String;)Ljava/lang/String;");
++	s_get_save_state_directory = method("getSaveStateDirectory", "()Ljava/nio/file/Path;");
++	s_get_pnach_path = method("getPnachPath", "(I)Ljava/nio/file/Path;");
++	s_on_game_changed = method("onGameChanged", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V");
++	s_on_vm_starting = method("onVMStarting", "()V");
++	s_on_vm_started = method("onVMStarted", "()V");
++	s_show_pause_menu = method("showPauseMenu", "()V");
++	s_report_error = method("reportErrorAsync", "(Ljava/lang/String;Ljava/lang/String;)V");
++	s_set_vibrator = method("setVibratorIntensity", "(Landroid/os/Vibrator;I)V");
++	s_set_managed_vibrators =
++		method("setManagedVibratorIntensity", "(Ljava/lang/Object;Landroid/os/Vibrator;ILandroid/os/Vibrator;I)V");
++
++	jclass object_class = env->FindClass("java/lang/Object");
++	s_object_to_string = FindMethod(env, object_class, "toString", "()Ljava/lang/String;");
++	env->DeleteLocalRef(object_class);
++
++	BindDataClasses(env);
++	BindConstants(env);
++	s_bound = true;
++	return true;
++}
++
++jobject A07::App::Context()
++{
++	return s_context;
++}
++jclass A07::App::LibraryClass()
++{
++	return s_library;
++}
++jclass A07::App::BridgeClass()
++{
++	return s_bridge;
++}
++jclass A07::App::StringClass()
++{
++	return s_string;
++}
++
++std::string A07::App::DataDirectory()
++{
++	return CallStringMethod(s_get_data_directory, "getDataDirectory", nullptr);
++}
++std::string A07::App::CoversDirectory()
++{
++	return CallStringMethod(s_get_covers_directory, "getCoversDirectory", nullptr);
++}
++std::string A07::App::GameSettingsPath(u32 crc)
++{
++	const jvalue args[] = {I(static_cast<s32>(crc))};
++	return CallStringMethod(s_get_game_settings_path, "getGameSettingsPath", args);
++}
++std::string A07::App::InputProfilePath(const std::string& name)
++{
++	JNIEnv* env = Env();
++	if (!env)
++		return {};
++	LocalFrame frame(env);
++	const jvalue args[] = {S(env, name)};
++	return CallStringMethod(s_get_input_profile_path, "getInputProfilePath", args);
++}
++std::string A07::App::MemoryCardPath(const std::string& name)
++{
++	JNIEnv* env = Env();
++	if (!env)
++		return {};
++	LocalFrame frame(env);
++	const jvalue args[] = {S(env, name)};
++	return CallStringMethod(s_get_memory_card_path, "getMemoryCardPath", args);
++}
++std::string A07::App::SaveStateDirectory()
++{
++	return CallPathMethod(s_get_save_state_directory, "getSaveStateDirectory", nullptr);
++}
++std::string A07::App::PatchPath(u32 crc)
++{
++	const jvalue args[] = {I(static_cast<s32>(crc))};
++	return CallPathMethod(s_get_pnach_path, "getPnachPath", args);
++}
++
++void A07::App::OnGameChanged(const std::string& path, const std::string& serial, const std::string& title, u32 crc)
++{
++	JNIEnv* env = Env();
++	if (!env)
++		return;
++	LocalFrame frame(env);
++	const jvalue args[] = {S(env, path), S(env, serial), S(env, title), I(static_cast<s32>(crc))};
++	CallVoid(s_on_game_changed, "onGameChanged", args);
++}
++void A07::App::OnVMStarting()
++{
++	CallVoid(s_on_vm_starting, "onVMStarting", nullptr);
++}
++void A07::App::OnVMStarted()
++{
++	CallVoid(s_on_vm_started, "onVMStarted", nullptr);
++}
++void A07::App::ShowPauseMenu()
++{
++	CallVoid(s_show_pause_menu, "showPauseMenu", nullptr);
++}
++void A07::App::ReportError(const std::string& title, const std::string& message)
++{
++	JNIEnv* env = Env();
++	if (!env)
++		return;
++	LocalFrame frame(env);
++	const jvalue args[] = {S(env, title), S(env, message)};
++	CallVoid(s_report_error, "reportErrorAsync", args);
++}
++void A07::App::SetVibrator(jobject vibrator, int intensity)
++{
++	jvalue args[2];
++	args[0].l = vibrator;
++	args[1] = I(intensity);
++	CallVoid(s_set_vibrator, "setVibratorIntensity", args);
++}
++void A07::App::SetManagedVibrators(jobject manager, jobject large, int large_intensity, jobject small, int small_intensity)
++{
++	jvalue args[5];
++	args[0].l = manager;
++	args[1].l = large;
++	args[2] = I(large_intensity);
++	args[3].l = small;
++	args[4] = I(small_intensity);
++	CallVoid(s_set_managed_vibrators, "setManagedVibratorIntensity", args);
++}
++
++jobject A07::App::NewGameListEntry(
++	JNIEnv* env, const GameList::Entry& entry, const std::string& title, const std::string& cover_path)
++{
++	const auto ordinal = [](const std::vector<int>& map, int value) {
++		return (value >= 0 && static_cast<size_t>(value) < map.size()) ? map[value] : 0;
++	};
++	// One value per role, in the order of game_roles. Times are in seconds.
++	return Make(env, s_game_entry,
++		{
++			I(ordinal(s_region_ordinals, static_cast<int>(entry.region))),
++			I(ordinal(s_type_ordinals, static_cast<int>(entry.type))),
++			S(env, entry.path),
++			S(env, entry.serial),
++			S(env, title),
++			J(static_cast<s64>(entry.total_size)),
++			J(static_cast<s64>(entry.last_modified_time)),
++			J(static_cast<s64>(entry.last_played_time)),
++			J(static_cast<s64>(entry.total_played_time)),
++			I(static_cast<s32>(entry.crc)),
++			I(ordinal(s_rating_ordinals, static_cast<int>(entry.compatibility_rating))),
++			S(env, cover_path),
++		});
++}
++
++jobject A07::App::NewHotkeyInfo(
++	JNIEnv* env, const std::string& name, const std::string& category, const std::string& display_name)
++{
++	return Make(env, s_hotkey, {S(env, name), S(env, category), S(env, display_name)});
++}
++
++jobject A07::App::NewInputBindingInfo(JNIEnv* env, const InputBindingInfo& info)
++{
++	const size_t type = static_cast<size_t>(info.bind_type);
++	return Make(env, s_binding,
++		{
++			S(env, info.name ? info.name : ""),
++			S(env, info.display_name ? info.display_name : ""),
++			I(type < std::size(s_binding_types) ? s_binding_types[type] : 0),
++			I(info.bind_index),
++			I(static_cast<int>(info.generic_mapping)),
++		});
++}
++
++jobject A07::App::NewSettingInfo(JNIEnv* env, const SettingInfo& info)
++{
++	if (!s_setting_ctor)
++		return nullptr;
++
++	std::vector<std::string> options;
++	if (info.options)
++	{
++		for (const char* const* option = info.options; *option; option++)
++			options.emplace_back(*option);
++	}
++	else if (info.get_options)
++	{
++		for (const auto& [value, display] : info.get_options())
++			options.push_back(value);
++	}
++
++	const auto text = [env](const char* value) { return value ? ToJString(env, value) : nullptr; };
++	const size_t type = static_cast<size_t>(info.type);
++	jvalue args[11];
++	args[0] = I(type < std::size(s_setting_types) ? s_setting_types[type] : 0);
++	args[1].l = text(info.name);
++	args[2].l = text(info.display_name);
++	args[3].l = text(info.description);
++	args[4].l = text(info.default_value);
++	args[5].l = text(info.min_value);
++	args[6].l = text(info.max_value);
++	args[7].l = text(info.step_value);
++	args[8].l = text(info.format);
++	args[9].l = options.empty() ? nullptr : ToStringArray(env, options);
++	args[10].j = 0;
++	args[10].f = info.multiplier;
++	jobject object = env->NewObjectA(s_setting_class, s_setting_ctor, args);
++	if (ClearException(env, "new SettingInfo"))
++		return nullptr;
++	return object;
++}
++
++jobject A07::App::NewMemoryCardInfo(JNIEnv* env, const AvailableMcdInfo& info)
++{
++	const size_t type = static_cast<size_t>(info.type);
++	const size_t file_type = static_cast<size_t>(info.file_type);
++	return Make(env, s_card,
++		{
++			S(env, info.name),
++			S(env, info.path),
++			I(type < std::size(s_card_types) ? s_card_types[type] : 0),
++			I(file_type < std::size(s_card_file_types) ? s_card_file_types[file_type] : 0),
++			I(static_cast<s32>(std::min<u64>(static_cast<u64>(info.size), 0x7fffffff))),
++		});
++}
++
++jobject A07::App::NewAchievement(JNIEnv* env, u32 id, const std::string& name, const std::string& description,
++	const std::string& badge_path, u32 points, bool locked)
++{
++	return Make(env, s_achievement,
++		{I(static_cast<s32>(id)), S(env, name), S(env, description), S(env, badge_path), I(points), Z(locked)});
++}
++
++int A07::App::MemoryCardTypeFromJava(int java_value)
++{
++	for (size_t i = 0; i < std::size(s_card_types); i++)
++	{
++		if (s_card_types[i] == java_value)
++			return static_cast<int>(i);
++	}
++	return static_cast<int>(MemoryCardType::File);
++}
++
++int A07::App::MemoryCardFileTypeFromJava(int java_value)
++{
++	for (size_t i = 0; i < std::size(s_card_file_types); i++)
++	{
++		if (s_card_file_types[i] == java_value)
++			return static_cast<int>(i);
++	}
++	return static_cast<int>(MemoryCardFileType::PS2_8MB);
++}
++
++int A07::App::VibrationCapabilityToJava(int core_value)
++{
++	return (core_value >= 0 && static_cast<size_t>(core_value) < std::size(s_vibration_caps)) ?
++	           s_vibration_caps[core_value] :
++	           s_vibration_caps[0];
++}
+diff --git a/platforms/aether/cpp/a07_bridge.h b/platforms/aether/cpp/a07_bridge.h
+new file mode 100644
+index 0000000..0108b64
+--- /dev/null
++++ b/platforms/aether/cpp/a07_bridge.h
+@@ -0,0 +1,160 @@
++// SPDX-FileCopyrightText: 2026 A07 port
++// SPDX-License-Identifier: GPL-3.0+
++
++// The native half of the bridge between the AetherSX2 screens and this core.
++//   a07_jni.cpp       small Java helpers
++//   a07_app.cpp       calls into the app's Java classes, and building the objects they expect
++//   a07_settings.cpp  turning the app's saved settings into the core's settings
++//   a07_input.cpp     controllers, touch buttons, shortcuts and vibration
++//   a07_gamelist.cpp  the game list, covers and folder listing
++//   a07_native.cpp    everything else, and start-up
++
++#pragma once
++
++#include "common/Pcsx2Defs.h"
++
++#include <jni.h>
++
++#include <functional>
++#include <map>
++#include <string>
++#include <string_view>
++#include <vector>
++
++class SettingsInterface;
++struct HotkeyInfo;
++struct InputBindingInfo;
++struct SettingInfo;
++struct AvailableMcdInfo;
++
++namespace GameList
++{
++	struct Entry;
++}
++
++/// Declares one of the app's native methods (all are static members of NativeLibrary).
++#define A07_NATIVE(return_type, name) \
++	extern "C" JNIEXPORT return_type JNICALL Java_xyz_aethersx2_android_NativeLibrary_##name
++
++namespace A07
++{
++	// ---- Java helpers ----
++
++	/// The calling thread's JNIEnv. Threads the core created are attached on first use.
++	JNIEnv* Env();
++
++	std::string ToString(JNIEnv* env, jstring str);
++	jstring ToJString(JNIEnv* env, std::string_view str);
++
++	/// Logs and clears a pending Java exception. Returns true if there was one.
++	bool ClearException(JNIEnv* env, const char* where);
++
++	jclass FindGlobalClass(JNIEnv* env, const char* name);
++	jmethodID FindMethod(JNIEnv* env, jclass cls, const char* name, const char* signature, bool is_static = false);
++	int IntConstant(JNIEnv* env, jclass cls, const char* name, int fallback);
++
++	jobjectArray ToStringArray(JNIEnv* env, const std::vector<std::string>& items);
++	std::vector<std::string> ToStringVector(JNIEnv* env, jobjectArray array);
++
++	/// Frees every local reference made inside its scope.
++	class LocalFrame
++	{
++	public:
++		explicit LocalFrame(JNIEnv* env, jint capacity = 32)
++			: m_env(env)
++			, m_pushed(env && env->PushLocalFrame(capacity) == 0)
++		{
++		}
++		~LocalFrame()
++		{
++			if (m_pushed)
++				m_env->PopLocalFrame(nullptr);
++		}
++		LocalFrame(const LocalFrame&) = delete;
++		LocalFrame& operator=(const LocalFrame&) = delete;
++
++	private:
++		JNIEnv* m_env;
++		bool m_pushed;
++	};
++
++	// ---- The app's Java side ----
++
++	namespace App
++	{
++		/// Looks up every class and method used later. Must run on a thread Java started.
++		bool Bind(JNIEnv* env, jobject context);
++
++		jobject Context();
++		jclass LibraryClass();
++		jclass BridgeClass();
++		jclass StringClass();
++
++		// Where the app keeps things. Empty when the app cannot say.
++		std::string DataDirectory();
++		std::string CoversDirectory();
++		std::string GameSettingsPath(u32 crc);
++		std::string InputProfilePath(const std::string& name);
++		std::string MemoryCardPath(const std::string& name);
++		std::string SaveStateDirectory();
++		std::string PatchPath(u32 crc);
++
++		void OnGameChanged(const std::string& path, const std::string& serial, const std::string& title, u32 crc);
++		void OnVMStarting();
++		void OnVMStarted();
++		void ShowPauseMenu();
++		void ReportError(const std::string& title, const std::string& message);
++		void SetVibrator(jobject vibrator, int intensity);
++		void SetManagedVibrators(jobject manager, jobject large, int large_intensity, jobject small, int small_intensity);
++
++		// Objects handed to the screens. All return a local reference, or null.
++		jobject NewGameListEntry(JNIEnv* env, const GameList::Entry& entry, const std::string& title, const std::string& cover_path);
++		jobject NewHotkeyInfo(JNIEnv* env, const std::string& name, const std::string& category, const std::string& display_name);
++		jobject NewInputBindingInfo(JNIEnv* env, const InputBindingInfo& info);
++		jobject NewSettingInfo(JNIEnv* env, const SettingInfo& info);
++		jobject NewMemoryCardInfo(JNIEnv* env, const AvailableMcdInfo& info);
++		jobject NewAchievement(JNIEnv* env, u32 id, const std::string& name, const std::string& description,
++			const std::string& badge_path, u32 points, bool locked);
++
++		/// MemoryCardInfo's own constants, translated back to the core's values.
++		int MemoryCardTypeFromJava(int java_value);
++		int MemoryCardFileTypeFromJava(int java_value);
++		int VibrationCapabilityToJava(int core_value);
++	} // namespace App
++
++	// ---- Settings ----
++
++	struct Preference
++	{
++		char type = 's';
++		std::vector<std::string> values;
++	};
++	using Preferences = std::map<std::string, Preference, std::less<>>;
++
++	/// Rebuilds the core's settings from the app's saved settings, if they changed (or if forced).
++	void SyncSettings(JNIEnv* env, bool force);
++	/// The app's saved settings as of the last SyncSettings().
++	Preferences GetPreferences();
++	std::string PreferenceString(const std::string& key);
++	/// Triples of {key, type, value}; see Bridge.writePreferences.
++	void WritePreferences(JNIEnv* env, const std::vector<std::string>& triples);
++	/// Puts every setting on the app's global screens back to its default.
++	void ApplyScreenDefaults(JNIEnv* env);
++	/// Renames settings the old core used to what this core reads.
++	void TranslateOldSettings(SettingsInterface& si);
++	/// Points the core at the graphics driver packed into the app, if there is one.
++	void SetBundledDriver(JNIEnv* env);
++
++	// ---- Controllers ----
++
++	void SetInputDevices(JNIEnv* env, jobjectArray devices);
++	void InvalidateBindings();
++	void ButtonEvent(int device, int button, bool pressed);
++	void AxisEvent(int device, int axis, float value);
++	bool HasBindingsForButton(int device, int button);
++	void Rumble(int pad, int large_motor, int small_motor);
++
++	// ---- Game list ----
++
++	bool FindContentFiles(const char* path, u32 flags, void* results);
++} // namespace A07
+diff --git a/platforms/aether/cpp/a07_gamelist.cpp b/platforms/aether/cpp/a07_gamelist.cpp
+new file mode 100644
+index 0000000..4005a38
+--- /dev/null
++++ b/platforms/aether/cpp/a07_gamelist.cpp
+@@ -0,0 +1,264 @@
++// SPDX-FileCopyrightText: 2026 A07 port
++// SPDX-License-Identifier: GPL-3.0+
++
++// The game list, cover downloads, and listing the folders the player picked on the phone.
++
++#include "a07_bridge.h"
++
++#include "common/Console.h"
++#include "common/FileSystem.h"
++#include "common/Path.h"
++#include "common/ProgressCallback.h"
++#include "common/StringUtil.h"
++
++#include "GameDatabase.h"
++#include "GameList.h"
++
++#include <mutex>
++
++namespace
++{
++	/// Shows the core's progress in the app's own progress dialog.
++	class AppProgress final : public BaseProgressCallback
++	{
++	public:
++		AppProgress(JNIEnv* env, jobject callback)
++			: m_callback(callback ? env->NewGlobalRef(callback) : nullptr)
++		{
++			if (!m_callback)
++				return;
++			jclass cls = env->GetObjectClass(m_callback);
++			m_set_title = A07::FindMethod(env, cls, "setTitle", "(Ljava/lang/String;)V");
++			m_set_status = A07::FindMethod(env, cls, "setStatusText", "(Ljava/lang/String;)V");
++			m_set_range = A07::FindMethod(env, cls, "setProgressRange", "(I)V");
++			m_set_value = A07::FindMethod(env, cls, "setProgressValue", "(I)V");
++			m_modal_error = A07::FindMethod(env, cls, "modalError", "(Ljava/lang/String;)V");
++			m_modal_confirm = A07::FindMethod(env, cls, "modalConfirmation", "(Ljava/lang/String;)Z");
++			m_modal_info = A07::FindMethod(env, cls, "modalInformation", "(Ljava/lang/String;)V");
++			m_dismiss = A07::FindMethod(env, cls, "dismiss", "()V");
++			env->DeleteLocalRef(cls);
++		}
++
++		~AppProgress() override
++		{
++			JNIEnv* env = A07::Env();
++			if (!env || !m_callback)
++				return;
++			if (m_dismiss)
++			{
++				env->CallVoidMethod(m_callback, m_dismiss);
++				A07::ClearException(env, "dismiss");
++			}
++			env->DeleteGlobalRef(m_callback);
++		}
++
++		void SetTitle(const char* title) override { Text(m_set_title, title); }
++		void SetStatusText(const char* text) override
++		{
++			BaseProgressCallback::SetStatusText(text);
++			Text(m_set_status, text);
++		}
++		void SetProgressRange(u32 range) override
++		{
++			BaseProgressCallback::SetProgressRange(range);
++			Number(m_set_range, m_progress_range);
++		}
++		void SetProgressValue(u32 value) override
++		{
++			BaseProgressCallback::SetProgressValue(value);
++			Number(m_set_value, m_progress_value);
++		}
++
++		void DisplayError(const char* message) override { Console.Error("%s", message); }
++		void DisplayWarning(const char* message) override { Console.Warning("%s", message); }
++		void DisplayInformation(const char* message) override { Console.WriteLn("%s", message); }
++		void DisplayDebugMessage(const char* message) override { DevCon.WriteLn("%s", message); }
++
++		void ModalError(const char* message) override { Text(m_modal_error, message); }
++		void ModalInformation(const char* message) override { Text(m_modal_info, message); }
++		bool ModalConfirmation(const char* message) override
++		{
++			JNIEnv* env = A07::Env();
++			if (!env || !m_callback || !m_modal_confirm)
++				return false;
++			A07::LocalFrame frame(env);
++			const bool result = env->CallBooleanMethod(m_callback, m_modal_confirm, A07::ToJString(env, message));
++			return !A07::ClearException(env, "modalConfirmation") && result;
++		}
++
++	private:
++		void Text(jmethodID method, const char* text)
++		{
++			JNIEnv* env = A07::Env();
++			if (!env || !m_callback || !method)
++				return;
++			A07::LocalFrame frame(env);
++			env->CallVoidMethod(m_callback, method, A07::ToJString(env, text ? text : ""));
++			A07::ClearException(env, "progress text");
++		}
++		void Number(jmethodID method, u32 value)
++		{
++			JNIEnv* env = A07::Env();
++			if (!env || !m_callback || !method)
++				return;
++			env->CallVoidMethod(m_callback, method, static_cast<jint>(value));
++			A07::ClearException(env, "progress number");
++		}
++
++		jobject m_callback;
++		jmethodID m_set_title = nullptr;
++		jmethodID m_set_status = nullptr;
++		jmethodID m_set_range = nullptr;
++		jmethodID m_set_value = nullptr;
++		jmethodID m_modal_error = nullptr;
++		jmethodID m_modal_confirm = nullptr;
++		jmethodID m_modal_info = nullptr;
++		jmethodID m_dismiss = nullptr;
++	};
++
++	/// Games the database does not know are named after their file, which for a folder picked on
++	/// the phone is still in its encoded form.
++	std::string DisplayTitle(const GameList::Entry& entry)
++	{
++		const std::string& title = entry.GetTitle();
++		if (!entry.path.starts_with("content://") || title.find('%') == std::string::npos)
++			return title;
++		std::string decoded = Path::URLDecode(title);
++		const std::string::size_type cut = decoded.find_last_of("/:");
++		if (cut != std::string::npos && cut + 1 < decoded.size())
++			decoded.erase(0, cut + 1);
++		return decoded;
++	}
++
++	jobject NewEntry(JNIEnv* env, const GameList::Entry& entry)
++	{
++		return A07::App::NewGameListEntry(env, entry, DisplayTitle(entry), GameList::GetCoverImagePathForEntry(&entry));
++	}
++} // namespace
++
++bool A07::FindContentFiles(const char* path, u32 flags, void* results)
++{
++	if (std::string_view(path).starts_with("content://") == false)
++		return false;
++
++	FileSystem::FindResultsArray& out = *static_cast<FileSystem::FindResultsArray*>(results);
++	if (!(flags & FILESYSTEM_FIND_KEEP_ARRAY))
++		out.clear();
++
++	JNIEnv* env = Env();
++	if (!env)
++		return true;
++	LocalFrame frame(env, 16);
++	jmethodID method = FindMethod(env, App::BridgeClass(), "findFiles",
++		"(Landroid/content/Context;Ljava/lang/String;Z)[Ljava/lang/String;", true);
++	if (!method)
++		return true;
++	jobjectArray array = static_cast<jobjectArray>(env->CallStaticObjectMethod(App::BridgeClass(), method,
++		App::Context(), ToJString(env, path), static_cast<jboolean>((flags & FILESYSTEM_FIND_RECURSIVE) != 0)));
++	if (ClearException(env, "findFiles"))
++		return true;
++
++	const std::vector<std::string> items = ToStringVector(env, array);
++	for (size_t i = 0; i + 3 < items.size(); i += 4)
++	{
++		FILESYSTEM_FIND_DATA data = {};
++		data.FileName = items[i].starts_with("content://") || items[i].starts_with("/") ?
++		                    items[i] :
++		                    std::string(path) + "/" + items[i];
++		data.Size = StringUtil::FromChars<s64>(items[i + 1]).value_or(0);
++		s64 modified = StringUtil::FromChars<s64>(items[i + 2]).value_or(0);
++		if (modified > 100000000000LL) // milliseconds
++			modified /= 1000;
++		data.ModificationTime = static_cast<std::time_t>(modified);
++		data.CreationTime = data.ModificationTime;
++		out.push_back(std::move(data));
++	}
++	return true;
++}
++
++// ---- The app's native methods ----
++
++A07_NATIVE(void, refreshGameList)(JNIEnv* env, jclass, jboolean invalidate_cache, jboolean, jobject callback)
++{
++	A07::SyncSettings(env, true);
++	AppProgress progress(env, callback);
++	GameList::Refresh(invalidate_cache == JNI_TRUE, false, &progress);
++}
++
++A07_NATIVE(jobjectArray, getGameListEntries)(JNIEnv* env, jclass)
++{
++	static std::once_flag s_loaded;
++	std::call_once(s_loaded, [env]() {
++		bool empty;
++		{
++			auto lock = GameList::GetLock();
++			empty = GameList::GetEntryCount() == 0;
++		}
++		// Nothing scanned yet: show what the last run found.
++		if (empty)
++		{
++			A07::SyncSettings(env, false);
++			GameList::Refresh(false, true);
++		}
++	});
++
++	std::vector<GameList::Entry> entries;
++	{
++		auto lock = GameList::GetLock();
++		const u32 count = GameList::GetEntryCount();
++		entries.reserve(count);
++		for (u32 i = 0; i < count; i++)
++			entries.push_back(*GameList::GetEntryByIndex(i));
++	}
++
++	jclass cls = A07::FindGlobalClass(env, "xyz/aethersx2/android/GameListEntry");
++	jobjectArray array = env->NewObjectArray(static_cast<jsize>(entries.size()), cls, nullptr);
++	for (size_t i = 0; array && i < entries.size(); i++)
++	{
++		A07::LocalFrame frame(env, 16);
++		env->SetObjectArrayElement(array, static_cast<jsize>(i), NewEntry(env, entries[i]));
++	}
++	env->DeleteGlobalRef(cls);
++	return array;
++}
++
++A07_NATIVE(jobject, getGameListEntry)(JNIEnv* env, jclass, jstring path)
++{
++	const std::string game_path = A07::ToString(env, path);
++	GameList::Entry entry;
++	{
++		auto lock = GameList::GetLock();
++		const GameList::Entry* found = GameList::GetEntryForPath(game_path.c_str());
++		if (!found)
++			return nullptr;
++		entry = *found;
++	}
++	return NewEntry(env, entry);
++}
++
++A07_NATIVE(jstring, getPathForSerialAndCRC)(JNIEnv* env, jclass, jstring serial, jint crc)
++{
++	const std::string game_serial = A07::ToString(env, serial);
++	std::string path;
++	{
++		auto lock = GameList::GetLock();
++		if (const GameList::Entry* entry = GameList::GetEntryBySerialAndCRC(game_serial, static_cast<u32>(crc)))
++			path = entry->path;
++	}
++	return path.empty() ? nullptr : A07::ToJString(env, path);
++}
++
++A07_NATIVE(jstring, lookupGameNameBySerial)(JNIEnv* env, jclass, jstring serial)
++{
++	const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(A07::ToString(env, serial));
++	if (!game)
++		return nullptr;
++	return A07::ToJString(env, game->name_en.empty() ? game->name : game->name_en);
++}
++
++A07_NATIVE(void, downloadCovers)(JNIEnv* env, jclass, jobjectArray urls, jobject callback)
++{
++	A07::SyncSettings(env, true);
++	AppProgress progress(env, callback);
++	GameList::DownloadCovers(A07::ToStringVector(env, urls), false, &progress);
++}
+diff --git a/platforms/aether/cpp/a07_input.cpp b/platforms/aether/cpp/a07_input.cpp
+new file mode 100644
+index 0000000..45e4d0b
+--- /dev/null
++++ b/platforms/aether/cpp/a07_input.cpp
+@@ -0,0 +1,692 @@
++// SPDX-FileCopyrightText: 2026 A07 port
++// SPDX-License-Identifier: GPL-3.0+
++
++// Controllers, touch buttons, shortcuts and vibration. The app saves bindings as
++// "<device>/Button<code>" or "<device>/+Axis<code>" under "Pad<n>/<button>" and "Hotkeys/<name>";
++// this file matches the app's input events against them and drives the core's pads.
++
++#include "a07_bridge.h"
++
++#include "common/Console.h"
++#include "common/FileSystem.h"
++#include "common/StringUtil.h"
++
++#include "Host.h"
++#include "INISettingsInterface.h"
++#include "Input/InputManager.h"
++#include "SIO/Pad/Pad.h"
++#include "VMManager.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <mutex>
++#include <optional>
++
++namespace
++{
++	constexpr u32 NUM_PADS = 8;
++
++	struct Device
++	{
++		std::string descriptor;
++		jobject manager = nullptr; // global reference, may be null
++		std::vector<jobject> vibrators; // global references
++	};
++
++	/// One physical control named by a binding.
++	struct Element
++	{
++		std::string device;
++		int occurrence = 0; // which of several devices with the same descriptor
++		bool is_axis = false;
++		int code = 0;
++		int direction = 1; // for axes: which half
++	};
++
++	enum class TargetKind
++	{
++		PadBind,
++		Macro,
++		Hotkey,
++	};
++
++	struct Binding
++	{
++		std::vector<Element> chord; // all must be held
++		TargetKind kind = TargetKind::PadBind;
++		u32 pad = 0;
++		u32 index = 0; // pad bind or macro number
++		std::string hotkey_name;
++		void (*hotkey)(s32) = nullptr;
++		float last = 0.0f;
++	};
++
++	struct Motor
++	{
++		std::string device;
++		int occurrence = 0;
++		int vibrator = 0;
++	};
++
++	struct PadSetup
++	{
++		const Pad::ControllerInfo* info = nullptr;
++		std::vector<Motor> large, small;
++		// For macros: the pad binds each one presses, and how hard.
++		std::vector<u32> macro_binds[Pad::NUM_MACRO_BUTTONS_PER_CONTROLLER];
++		float macro_pressure[Pad::NUM_MACRO_BUTTONS_PER_CONTROLLER] = {};
++	};
++
++	std::mutex s_mutex;
++	std::vector<Device> s_devices;
++	std::vector<Binding> s_bindings;
++	PadSetup s_pads[NUM_PADS];
++	std::map<std::pair<int, int>, bool> s_buttons; // (device, code) -> held
++	std::map<std::pair<int, int>, float> s_axes; // (device, code) -> position
++	std::atomic<bool> s_bindings_dirty{true};
++
++	/// Splits "name[2]" into the name and 2.
++	void SplitDevice(std::string_view text, std::string* name, int* occurrence)
++	{
++		*occurrence = 0;
++		if (!text.empty() && text.back() == ']')
++		{
++			const std::string_view::size_type open = text.rfind('[');
++			if (open != std::string_view::npos)
++			{
++				const std::string_view number = text.substr(open + 1, text.size() - open - 2);
++				if (const std::optional<int> value = StringUtil::FromChars<int>(number))
++				{
++					*occurrence = *value;
++					text = text.substr(0, open);
++				}
++			}
++		}
++		name->assign(text);
++	}
++
++	std::optional<Element> ParseElement(std::string_view text)
++	{
++		text = StringUtil::StripWhitespace(text);
++		const std::string_view::size_type slash = text.rfind('/');
++		if (slash == std::string_view::npos)
++			return std::nullopt;
++
++		Element element;
++		SplitDevice(text.substr(0, slash), &element.device, &element.occurrence);
++		std::string_view control = text.substr(slash + 1);
++		if (control.starts_with("Button"))
++		{
++			const std::optional<int> code = StringUtil::FromChars<int>(control.substr(6));
++			if (!code)
++				return std::nullopt;
++			element.code = *code;
++			return element;
++		}
++		if (control.size() > 5 && (control[0] == '+' || control[0] == '-') && control.substr(1).starts_with("Axis"))
++		{
++			const std::optional<int> code = StringUtil::FromChars<int>(control.substr(5));
++			if (!code)
++				return std::nullopt;
++			element.is_axis = true;
++			element.direction = (control[0] == '-') ? -1 : 1;
++			element.code = *code;
++			return element;
++		}
++		return std::nullopt; // sensors and pointers are not handled yet
++	}
++
++	std::vector<Element> ParseChord(std::string_view text)
++	{
++		std::vector<Element> chord;
++		for (const std::string_view part : StringUtil::SplitString(text, '&', true))
++		{
++			std::optional<Element> element = ParseElement(part);
++			if (!element)
++				return {};
++			chord.push_back(std::move(*element));
++		}
++		return chord;
++	}
++
++	/// The device list position of the nth device with this descriptor. s_mutex held.
++	int FindDevice(const std::string& descriptor, int occurrence)
++	{
++		for (size_t i = 0; i < s_devices.size(); i++)
++		{
++			if (s_devices[i].descriptor == descriptor && occurrence-- == 0)
++				return static_cast<int>(i);
++		}
++		return -1;
++	}
++
++	bool DeviceMatches(const Element& element, int device)
++	{
++		// An event from a device the list does not know matches by control alone.
++		if (device < 0 || static_cast<size_t>(device) >= s_devices.size())
++			return true;
++		return FindDevice(element.device, element.occurrence) == device;
++	}
++
++	float ElementValue(const Element& element)
++	{
++		float best = 0.0f;
++		if (element.is_axis)
++		{
++			for (const auto& [key, value] : s_axes)
++			{
++				if (key.second == element.code && DeviceMatches(element, key.first))
++					best = std::max(best, value * static_cast<float>(element.direction));
++			}
++		}
++		else
++		{
++			for (const auto& [key, held] : s_buttons)
++			{
++				if (held && key.second == element.code && DeviceMatches(element, key.first))
++					best = 1.0f;
++			}
++		}
++		return std::min(best, 1.0f);
++	}
++
++	/// Settings seen by the controllers: the app's saved ones, or the game's or a profile's.
++	struct Source
++	{
++		const A07::Preferences* preferences = nullptr;
++		const SettingsInterface* file = nullptr;
++
++		std::vector<std::string> List(const std::string& section, const std::string& key) const
++		{
++			if (file)
++				return file->GetStringList(section.c_str(), key.c_str());
++			const auto it = preferences->find(section + "/" + key);
++			return it != preferences->end() ? it->second.values : std::vector<std::string>();
++		}
++		std::string Value(const std::string& section, const std::string& key) const
++		{
++			const std::vector<std::string> list = List(section, key);
++			return list.empty() ? std::string() : list.front();
++		}
++	};
++
++	void RebuildBindings()
++	{
++		if (!s_bindings_dirty.exchange(false))
++			return;
++		JNIEnv* env = A07::Env();
++		const A07::Preferences preferences = A07::GetPreferences();
++		Source pads{&preferences, nullptr};
++		Source hotkeys{&preferences, nullptr};
++
++		// A running game may have its own controller settings, or use a named profile.
++		std::unique_ptr<INISettingsInterface> game_file;
++		std::string profile;
++		bool use_game = false;
++		{
++			auto lock = Host::GetSettingsLock();
++			if (SettingsInterface* game = Host::Internal::GetGameSettingsLayer())
++			{
++				use_game = game->GetBoolValue("Pad", "UseGameSettingsForController", false);
++				profile = game->GetStringValue("Pad", "InputProfileName", "");
++				if (profile.empty())
++					profile = game->GetStringValue("EmuCore", "InputProfileName", "");
++				if (use_game)
++				{
++					game_file = std::make_unique<INISettingsInterface>(
++						static_cast<INISettingsInterface*>(game)->GetFileName());
++				}
++			}
++		}
++		if (!profile.empty() && env)
++		{
++			const std::string path = A07::App::InputProfilePath(profile);
++			if (!path.empty() && FileSystem::FileExists(path.c_str()))
++				game_file = std::make_unique<INISettingsInterface>(path);
++		}
++		if (game_file && game_file->Load())
++			pads = Source{nullptr, game_file.get()};
++
++		std::lock_guard lock(s_mutex);
++		s_bindings.clear();
++
++		const auto add = [](const std::vector<std::string>& texts, const Binding& prototype) {
++			for (const std::string& text : texts)
++			{
++				Binding binding = prototype;
++				binding.chord = ParseChord(text);
++				if (!binding.chord.empty())
++					s_bindings.push_back(std::move(binding));
++			}
++		};
++
++		for (u32 pad = 0; pad < NUM_PADS; pad++)
++		{
++			PadSetup& setup = s_pads[pad];
++			setup = PadSetup();
++			const std::string section = Pad::GetConfigSection(pad);
++			std::string type = pads.Value(section, "Type");
++			if (type.empty())
++				type = Pad::GetControllerInfo(Pad::GetDefaultPadType(pad))->name;
++			setup.info = Pad::GetControllerInfoByName(type);
++			if (!setup.info)
++				continue;
++
++			for (const InputBindingInfo& info : setup.info->bindings)
++			{
++				const std::vector<std::string> texts = pads.List(section, info.name);
++				if (info.bind_type == InputBindingInfo::Type::Motor)
++				{
++					const bool is_large = std::string_view(info.name).starts_with("Large");
++					for (const std::string& text : texts)
++					{
++						const std::string::size_type slash = text.rfind('/');
++						if (slash == std::string::npos || text.compare(slash + 1, 8, "Vibrator") != 0)
++							continue;
++						Motor motor;
++						SplitDevice(std::string_view(text).substr(0, slash), &motor.device, &motor.occurrence);
++						motor.vibrator = StringUtil::FromChars<int>(std::string_view(text).substr(slash + 9)).value_or(0);
++						(is_large ? setup.large : setup.small).push_back(std::move(motor));
++					}
++					continue;
++				}
++				Binding binding;
++				binding.pad = pad;
++				binding.index = info.bind_index;
++				add(texts, binding);
++			}
++
++			for (u32 macro = 0; macro < Pad::NUM_MACRO_BUTTONS_PER_CONTROLLER; macro++)
++			{
++				const std::string name = "Macro" + std::to_string(macro + 1);
++				for (const std::string& text : pads.List(section, name + "Binds"))
++				{
++					for (const std::string_view part : StringUtil::SplitString(text, '&', true))
++					{
++						if (const std::optional<u32> index = setup.info->GetBindIndex(StringUtil::StripWhitespace(part)))
++							setup.macro_binds[macro].push_back(*index);
++					}
++				}
++				setup.macro_pressure[macro] = std::clamp(
++					StringUtil::FromChars<float>(pads.Value(section, name + "Pressure")).value_or(1.0f), 0.0f, 1.0f);
++				Binding binding;
++				binding.kind = TargetKind::Macro;
++				binding.pad = pad;
++				binding.index = macro;
++				add(pads.List(section, name), binding);
++			}
++		}
++
++		for (const HotkeyInfo* hotkey : InputManager::GetHotkeyList())
++		{
++			Binding binding;
++			binding.kind = TargetKind::Hotkey;
++			binding.hotkey_name = hotkey->name;
++			binding.hotkey = hotkey->handler;
++			add(hotkeys.List("Hotkeys", hotkey->name), binding);
++		}
++	}
++
++	void SetPad(u32 pad, u32 bind, float value)
++	{
++		Host::RunOnCPUThread([pad, bind, value]() {
++			if (VMManager::HasValidVM())
++				Pad::SetControllerState(pad, bind, value);
++		});
++	}
++
++	/// s_mutex held.
++	void PressMacro(u32 pad, u32 macro, bool pressed)
++	{
++		if (pad >= NUM_PADS || macro >= Pad::NUM_MACRO_BUTTONS_PER_CONTROLLER)
++			return;
++		const float value = pressed ? s_pads[pad].macro_pressure[macro] : 0.0f;
++		for (const u32 bind : s_pads[pad].macro_binds[macro])
++			SetPad(pad, bind, value);
++	}
++
++	/// Applies every binding that uses the control which just changed.
++	void Dispatch(bool is_axis, int code)
++	{
++		bool open_pause_menu = false;
++		{
++			std::lock_guard lock(s_mutex);
++			for (Binding& binding : s_bindings)
++			{
++				const bool uses = std::any_of(binding.chord.begin(), binding.chord.end(),
++					[is_axis, code](const Element& e) { return e.is_axis == is_axis && e.code == code; });
++				if (!uses)
++					continue;
++
++				float value = 1.0f;
++				for (const Element& element : binding.chord)
++					value = std::min(value, ElementValue(element));
++				if (value == binding.last)
++					continue;
++				const bool was_down = binding.last > 0.5f;
++				const bool down = value > 0.5f;
++				binding.last = value;
++
++				if (binding.kind == TargetKind::PadBind)
++				{
++					SetPad(binding.pad, binding.index, value);
++				}
++				else if (down != was_down)
++				{
++					if (binding.kind == TargetKind::Macro)
++					{
++						PressMacro(binding.pad, binding.index, down);
++					}
++					else if (binding.hotkey_name == "OpenPauseMenu")
++					{
++						open_pause_menu = open_pause_menu || down;
++					}
++					else if (void (*handler)(s32) = binding.hotkey)
++					{
++						Host::RunOnCPUThread([handler, down]() {
++							if (VMManager::HasValidVM())
++								handler(down ? 1 : 0);
++						});
++					}
++				}
++			}
++		}
++		if (open_pause_menu)
++			A07::App::ShowPauseMenu();
++	}
++} // namespace
++
++void A07::SetInputDevices(JNIEnv* env, jobjectArray devices)
++{
++	std::vector<Device> list;
++	const jsize count = devices ? env->GetArrayLength(devices) : 0;
++	for (jsize i = 0; i < count; i++)
++	{
++		LocalFrame frame(env, 32);
++		jobject object = env->GetObjectArrayElement(devices, i);
++		Device device;
++		if (object)
++		{
++			jclass cls = env->GetObjectClass(object);
++			jfieldID descriptor = env->GetFieldID(cls, "descriptor", "Ljava/lang/String;");
++			jfieldID manager = descriptor ? env->GetFieldID(cls, "vibratorManager", "Ljava/lang/Object;") : nullptr;
++			jfieldID vibrators = manager ? env->GetFieldID(cls, "vibrators", "[Landroid/os/Vibrator;") : nullptr;
++			if (!ClearException(env, "InputDeviceInfo") && vibrators)
++			{
++				device.descriptor = ToString(env, static_cast<jstring>(env->GetObjectField(object, descriptor)));
++				if (jobject value = env->GetObjectField(object, manager))
++					device.manager = env->NewGlobalRef(value);
++				if (jobjectArray array = static_cast<jobjectArray>(env->GetObjectField(object, vibrators)))
++				{
++					const jsize motors = std::min<jsize>(env->GetArrayLength(array), 8);
++					for (jsize m = 0; m < motors; m++)
++					{
++						jobject vibrator = env->GetObjectArrayElement(array, m);
++						device.vibrators.push_back(vibrator ? env->NewGlobalRef(vibrator) : nullptr);
++					}
++				}
++			}
++		}
++		list.push_back(std::move(device));
++	}
++
++	std::vector<Device> old;
++	{
++		std::lock_guard lock(s_mutex);
++		old.swap(s_devices);
++		s_devices = std::move(list);
++		s_buttons.clear();
++		s_axes.clear();
++	}
++	for (const Device& device : old)
++	{
++		if (device.manager)
++			env->DeleteGlobalRef(device.manager);
++		for (jobject vibrator : device.vibrators)
++		{
++			if (vibrator)
++				env->DeleteGlobalRef(vibrator);
++		}
++	}
++}
++
++void A07::InvalidateBindings()
++{
++	s_bindings_dirty = true;
++}
++
++void A07::ButtonEvent(int device, int button, bool pressed)
++{
++	RebuildBindings();
++	{
++		std::lock_guard lock(s_mutex);
++		s_buttons[{device, button}] = pressed;
++	}
++	Dispatch(false, button);
++}
++
++void A07::AxisEvent(int device, int axis, float value)
++{
++	RebuildBindings();
++	{
++		std::lock_guard lock(s_mutex);
++		s_axes[{device, axis}] = value;
++	}
++	Dispatch(true, axis);
++}
++
++bool A07::HasBindingsForButton(int device, int button)
++{
++	RebuildBindings();
++	std::lock_guard lock(s_mutex);
++	for (const Binding& binding : s_bindings)
++	{
++		for (const Element& element : binding.chord)
++		{
++			if (!element.is_axis && element.code == button && DeviceMatches(element, device))
++				return true;
++		}
++	}
++	return false;
++}
++
++void A07::Rumble(int pad, int large_motor, int small_motor)
++{
++	if (pad < 0 || static_cast<u32>(pad) >= NUM_PADS)
++		return;
++	RebuildBindings();
++	JNIEnv* env = Env();
++	if (!env)
++		return;
++
++	static int s_maximum = 0;
++	if (s_maximum == 0)
++		s_maximum = IntConstant(env, App::LibraryClass(), "MAX_VIBRATION_INTENSITY", 255);
++
++	struct Output
++	{
++		jobject manager;
++		jobject vibrator;
++		int intensity;
++	};
++	std::vector<Output> large, small;
++	{
++		std::lock_guard lock(s_mutex);
++		const auto resolve = [env](const std::vector<Motor>& motors, int strength, std::vector<Output>& out) {
++			const int intensity = std::clamp(strength, 0, 255) * s_maximum / 255;
++			for (const Motor& motor : motors)
++			{
++				const int index = FindDevice(motor.device, motor.occurrence);
++				if (index < 0 || motor.vibrator < 0 ||
++					static_cast<size_t>(motor.vibrator) >= s_devices[index].vibrators.size() ||
++					!s_devices[index].vibrators[motor.vibrator])
++				{
++					continue;
++				}
++				// Local references stay valid even if the device list changes after the lock.
++				out.push_back({s_devices[index].manager ? env->NewLocalRef(s_devices[index].manager) : nullptr,
++					env->NewLocalRef(s_devices[index].vibrators[motor.vibrator]), intensity});
++			}
++		};
++		resolve(s_pads[pad].large, large_motor, large);
++		resolve(s_pads[pad].small, small_motor, small);
++	}
++
++	for (Output& l : large)
++	{
++		for (Output& s : small)
++		{
++			if (!l.vibrator || !s.vibrator)
++				continue;
++			if (env->IsSameObject(l.vibrator, s.vibrator))
++			{
++				// One motor does both jobs.
++				l.intensity = std::max(l.intensity, s.intensity);
++				env->DeleteLocalRef(s.vibrator);
++				s.vibrator = nullptr;
++			}
++			else if (l.manager && s.manager && env->IsSameObject(l.manager, s.manager))
++			{
++				App::SetManagedVibrators(l.manager, l.vibrator, l.intensity, s.vibrator, s.intensity);
++				env->DeleteLocalRef(l.vibrator);
++				env->DeleteLocalRef(s.vibrator);
++				l.vibrator = s.vibrator = nullptr;
++			}
++		}
++	}
++	for (std::vector<Output>* outputs : {&large, &small})
++	{
++		for (const Output& output : *outputs)
++		{
++			if (output.vibrator)
++			{
++				App::SetVibrator(output.vibrator, output.intensity);
++				env->DeleteLocalRef(output.vibrator);
++			}
++			if (output.manager)
++				env->DeleteLocalRef(output.manager);
++		}
++	}
++}
++
++// ---- The app's native methods ----
++
++A07_NATIVE(void, setInputDevices)(JNIEnv* env, jclass, jobjectArray devices)
++{
++	A07::SetInputDevices(env, devices);
++}
++
++A07_NATIVE(void, handleControllerButtonEvent)(JNIEnv*, jclass, jint device, jint button, jboolean pressed)
++{
++	A07::ButtonEvent(device, button, pressed == JNI_TRUE);
++}
++
++A07_NATIVE(void, handleControllerAxisEvent)(JNIEnv*, jclass, jint device, jint axis, jfloat value)
++{
++	A07::AxisEvent(device, axis, std::isfinite(value) ? value : 0.0f);
++}
++
++A07_NATIVE(jboolean, hasAnyBindingsForControllerButton)(JNIEnv*, jclass, jint device, jint button)
++{
++	return A07::HasBindingsForButton(device, button) ? JNI_TRUE : JNI_FALSE;
++}
++
++A07_NATIVE(void, handlePointerEvent)(JNIEnv*, jclass, jint, jfloat, jfloat)
++{
++	// Pointer devices (light guns) are not connected yet.
++}
++
++A07_NATIVE(void, handleAccelerometerUpdate)(JNIEnv*, jclass, jfloat, jfloat, jfloat)
++{
++	// Motion controls are not connected yet.
++}
++
++A07_NATIVE(void, setPadValue)(JNIEnv*, jclass, jint pad, jint bind, jfloat value)
++{
++	if (pad >= 0 && static_cast<u32>(pad) < NUM_PADS && bind >= 0)
++		SetPad(static_cast<u32>(pad), static_cast<u32>(bind), std::clamp(value, 0.0f, 1.0f));
++}
++
++A07_NATIVE(void, setPadMacroState)(JNIEnv*, jclass, jint pad, jint macro, jboolean pressed)
++{
++	RebuildBindings();
++	std::lock_guard lock(s_mutex);
++	if (pad >= 0 && macro >= 0)
++		PressMacro(static_cast<u32>(pad), static_cast<u32>(macro), pressed == JNI_TRUE);
++}
++
++A07_NATIVE(jobjectArray, getPadBinds)(JNIEnv* env, jclass, jstring type, jboolean)
++{
++	const Pad::ControllerInfo* info = Pad::GetControllerInfoByName(A07::ToString(env, type));
++	if (!info)
++		return nullptr;
++	jclass cls = A07::FindGlobalClass(env, "xyz/aethersx2/android/InputBindingInfo");
++	jobjectArray array = env->NewObjectArray(static_cast<jsize>(info->bindings.size()), cls, nullptr);
++	for (size_t i = 0; array && i < info->bindings.size(); i++)
++	{
++		A07::LocalFrame frame(env, 16);
++		env->SetObjectArrayElement(array, static_cast<jsize>(i), A07::App::NewInputBindingInfo(env, info->bindings[i]));
++	}
++	env->DeleteGlobalRef(cls);
++	return array;
++}
++
++A07_NATIVE(jobjectArray, getPadSettings)(JNIEnv* env, jclass, jstring type)
++{
++	const Pad::ControllerInfo* info = Pad::GetControllerInfoByName(A07::ToString(env, type));
++	if (!info)
++		return nullptr;
++	jclass cls = A07::FindGlobalClass(env, "xyz/aethersx2/android/SettingInfo");
++	jobjectArray array = env->NewObjectArray(static_cast<jsize>(info->settings.size()), cls, nullptr);
++	for (size_t i = 0; array && i < info->settings.size(); i++)
++	{
++		A07::LocalFrame frame(env, 64);
++		env->SetObjectArrayElement(array, static_cast<jsize>(i), A07::App::NewSettingInfo(env, info->settings[i]));
++	}
++	env->DeleteGlobalRef(cls);
++	return array;
++}
++
++A07_NATIVE(jint, getPadVibrationCapabilities)(JNIEnv* env, jclass, jstring type)
++{
++	const Pad::ControllerInfo* info = Pad::GetControllerInfoByName(A07::ToString(env, type));
++	return A07::App::VibrationCapabilityToJava(info ? static_cast<int>(info->vibration_caps) : 0);
++}
++
++A07_NATIVE(jobjectArray, getHotkeyInfoList)(JNIEnv* env, jclass)
++{
++	const std::vector<const HotkeyInfo*> hotkeys = InputManager::GetHotkeyList();
++	jclass cls = A07::FindGlobalClass(env, "xyz/aethersx2/android/HotkeyInfo");
++	jobjectArray array = env->NewObjectArray(static_cast<jsize>(hotkeys.size()), cls, nullptr);
++	for (size_t i = 0; array && i < hotkeys.size(); i++)
++	{
++		A07::LocalFrame frame(env, 16);
++		const HotkeyInfo* hotkey = hotkeys[i];
++		env->SetObjectArrayElement(array, static_cast<jsize>(i),
++			A07::App::NewHotkeyInfo(env, hotkey->name, hotkey->category, hotkey->display_name));
++	}
++	env->DeleteGlobalRef(cls);
++	return array;
++}
++
++A07_NATIVE(void, setDefaultPadSettings)(JNIEnv* env, jclass)
++{
++	A07::SyncSettings(env, false);
++	std::vector<std::string> triples;
++	for (const auto& [key, pref] : A07::GetPreferences())
++	{
++		// "Pad1/...", "Pad2/..." and so on.
++		if (key.size() > 4 && key.starts_with("Pad") && key[3] >= '1' && key[3] <= '8' && key[4] == '/')
++			triples.insert(triples.end(), {key, "r", ""});
++	}
++	triples.insert(triples.end(), {"Pad1/Type", "s", "DualShock2"});
++	triples.insert(triples.end(), {"Pad2/Type", "s", "None"});
++	A07::WritePreferences(env, triples);
++	A07::SyncSettings(env, true);
++}
++
++extern "C" JNIEXPORT void JNICALL Java_a07_bridge_Bridge_rumble(JNIEnv*, jclass, jint pad, jint large, jint small)
++{
++	A07::Rumble(pad, large, small);
++}
+diff --git a/platforms/aether/cpp/a07_jni.cpp b/platforms/aether/cpp/a07_jni.cpp
+new file mode 100644
+index 0000000..37cd929
+--- /dev/null
++++ b/platforms/aether/cpp/a07_jni.cpp
+@@ -0,0 +1,199 @@
++// SPDX-FileCopyrightText: 2026 A07 port
++// SPDX-License-Identifier: GPL-3.0+
++
++#include "a07_bridge.h"
++
++#include "common/Console.h"
++
++// SDL attaches threads the core created to Java and detaches them when they end. The core's other
++// Android code uses it too, so there is exactly one owner of each thread's attachment.
++extern "C" void* SDL_GetAndroidJNIEnv(void);
++
++namespace A07
++{
++	static void AppendUtf8(std::string& out, u32 c)
++	{
++		if (c < 0x80)
++		{
++			out.push_back(static_cast<char>(c));
++		}
++		else if (c < 0x800)
++		{
++			out.push_back(static_cast<char>(0xC0 | (c >> 6)));
++			out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
++		}
++		else if (c < 0x10000)
++		{
++			out.push_back(static_cast<char>(0xE0 | (c >> 12)));
++			out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
++			out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
++		}
++		else
++		{
++			out.push_back(static_cast<char>(0xF0 | (c >> 18)));
++			out.push_back(static_cast<char>(0x80 | ((c >> 12) & 0x3F)));
++			out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
++			out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
++		}
++	}
++} // namespace A07
++
++JNIEnv* A07::Env()
++{
++	JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
++	if (env && env->ExceptionCheck())
++		env->ExceptionClear();
++	return env;
++}
++
++// Both conversions go through UTF-16: Java's "UTF" functions use their own variant of UTF-8, which
++// garbles file names containing characters such as emoji.
++std::string A07::ToString(JNIEnv* env, jstring str)
++{
++	std::string out;
++	if (!str)
++		return out;
++	const jsize length = env->GetStringLength(str);
++	const jchar* chars = env->GetStringChars(str, nullptr);
++	if (!chars)
++		return out;
++	out.reserve(static_cast<size_t>(length));
++	for (jsize i = 0; i < length; i++)
++	{
++		u32 c = chars[i];
++		if (c >= 0xD800 && c <= 0xDBFF && (i + 1) < length && chars[i + 1] >= 0xDC00 && chars[i + 1] <= 0xDFFF)
++			c = 0x10000 + ((c - 0xD800) << 10) + (chars[++i] - 0xDC00);
++		else if (c >= 0xD800 && c <= 0xDFFF)
++			c = 0xFFFD;
++		AppendUtf8(out, c);
++	}
++	env->ReleaseStringChars(str, chars);
++	return out;
++}
++
++jstring A07::ToJString(JNIEnv* env, std::string_view str)
++{
++	std::vector<jchar> out;
++	out.reserve(str.size());
++	for (size_t i = 0; i < str.size();)
++	{
++		const u8 lead = static_cast<u8>(str[i]);
++		u32 c;
++		size_t extra;
++		if (lead < 0x80)
++			c = lead, extra = 0;
++		else if ((lead & 0xE0) == 0xC0)
++			c = lead & 0x1F, extra = 1;
++		else if ((lead & 0xF0) == 0xE0)
++			c = lead & 0x0F, extra = 2;
++		else if ((lead & 0xF8) == 0xF0)
++			c = lead & 0x07, extra = 3;
++		else
++			c = 0xFFFD, extra = 0;
++		i++;
++		for (size_t j = 0; j < extra; j++, i++)
++		{
++			if (i >= str.size() || (static_cast<u8>(str[i]) & 0xC0) != 0x80)
++			{
++				c = 0xFFFD;
++				break;
++			}
++			c = (c << 6) | (static_cast<u8>(str[i]) & 0x3F);
++		}
++		if (c > 0x10FFFF)
++			c = 0xFFFD;
++		if (c >= 0x10000)
++		{
++			c -= 0x10000;
++			out.push_back(static_cast<jchar>(0xD800 + (c >> 10)));
++			out.push_back(static_cast<jchar>(0xDC00 + (c & 0x3FF)));
++		}
++		else
++		{
++			out.push_back(static_cast<jchar>(c));
++		}
++	}
++	static constexpr jchar empty = 0;
++	return env->NewString(out.empty() ? &empty : out.data(), static_cast<jsize>(out.size()));
++}
++
++bool A07::ClearException(JNIEnv* env, const char* where)
++{
++	if (!env->ExceptionCheck())
++		return false;
++	Console.Error("A07: Java exception in %s", where);
++	env->ExceptionDescribe();
++	env->ExceptionClear();
++	return true;
++}
++
++jclass A07::FindGlobalClass(JNIEnv* env, const char* name)
++{
++	jclass local = env->FindClass(name);
++	if (!local)
++	{
++		ClearException(env, name);
++		return nullptr;
++	}
++	jclass global = static_cast<jclass>(env->NewGlobalRef(local));
++	env->DeleteLocalRef(local);
++	return global;
++}
++
++jmethodID A07::FindMethod(JNIEnv* env, jclass cls, const char* name, const char* signature, bool is_static)
++{
++	if (!cls)
++		return nullptr;
++	jmethodID method = is_static ? env->GetStaticMethodID(cls, name, signature) : env->GetMethodID(cls, name, signature);
++	if (!method)
++	{
++		env->ExceptionClear();
++		Console.Error("A07: Java method %s%s not found", name, signature);
++	}
++	return method;
++}
++
++int A07::IntConstant(JNIEnv* env, jclass cls, const char* name, int fallback)
++{
++	if (!cls)
++		return fallback;
++	jfieldID field = env->GetStaticFieldID(cls, name, "I");
++	if (!field)
++	{
++		env->ExceptionClear();
++		Console.Warning("A07: Java constant %s not found, assuming %d", name, fallback);
++		return fallback;
++	}
++	return env->GetStaticIntField(cls, field);
++}
++
++jobjectArray A07::ToStringArray(JNIEnv* env, const std::vector<std::string>& items)
++{
++	jobjectArray array = env->NewObjectArray(static_cast<jsize>(items.size()), App::StringClass(), nullptr);
++	if (!array)
++		return nullptr;
++	for (size_t i = 0; i < items.size(); i++)
++	{
++		jstring item = ToJString(env, items[i]);
++		env->SetObjectArrayElement(array, static_cast<jsize>(i), item);
++		env->DeleteLocalRef(item);
++	}
++	return array;
++}
++
++std::vector<std::string> A07::ToStringVector(JNIEnv* env, jobjectArray array)
++{
++	std::vector<std::string> out;
++	if (!array)
++		return out;
++	const jsize count = env->GetArrayLength(array);
++	out.reserve(static_cast<size_t>(count));
++	for (jsize i = 0; i < count; i++)
++	{
++		jstring item = static_cast<jstring>(env->GetObjectArrayElement(array, i));
++		out.push_back(ToString(env, item));
++		if (item)
++			env->DeleteLocalRef(item);
++	}
++	return out;
++}
+diff --git a/platforms/aether/cpp/a07_native.cpp b/platforms/aether/cpp/a07_native.cpp
+new file mode 100644
+index 0000000..0134900
+--- /dev/null
++++ b/platforms/aether/cpp/a07_native.cpp
+@@ -0,0 +1,784 @@
++// SPDX-FileCopyrightText: 2026 A07 port
++// SPDX-License-Identifier: GPL-3.0+
++
++// Everything else the app asks of the core: start-up, running and stopping a game, save states,
++// speed modes, memory cards, BIOS files, USB devices, achievements and version text. Most of it is
++// a thin step onto the core's own Android functions (native-lib.cpp), which already deal with the
++// threading rules of the emulator.
++
++#include "a07_bridge.h"
++
++#include "common/A07Hooks.h"
++#include "common/Console.h"
++#include "common/FileSystem.h"
++#include "common/Path.h"
++#include "common/StringUtil.h"
++
++#include "Achievements.h"
++#include "BuildVersion.h"
++#include "Config.h"
++#include "GS/GS.h"
++#include "GS/Renderers/Common/GSDevice.h"
++#include "Host.h"
++#include "Input/InputManager.h"
++#include "MTGS.h"
++#include "R5900.h"
++#include "SIO/Memcard/MemoryCardFile.h"
++#include "SaveState.h"
++#include "USB/USB.h"
++#include "VMManager.h"
++#include "ps2/BiosTools.h"
++
++#include <atomic>
++#include <ctime>
++#include <mutex>
++#include <optional>
++#include <span>
++#include <utility>
++
++// ---- The core's own Android entry points (native-lib.cpp) ----
++
++struct ANativeWindow;
++
++extern std::atomic<bool> s_execute_exit;
++extern std::atomic<bool> s_stop_requested;
++extern ANativeWindow* s_window;
++
++extern "C"
++{
++	void Java_kr_co_iefriends_pcsx2_NativeApp_initialize(JNIEnv*, jclass, jstring, jstring, jint);
++	jboolean Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv*, jclass, jstring);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_pause(JNIEnv*, jclass);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_resume(JNIEnv*, jclass);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_onNativeSurfaceChanged(JNIEnv*, jclass, jobject, jint, jint);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_onNativeSurfaceDestroyed(JNIEnv*, jclass);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_setDisplayRefreshRate(JNIEnv*, jclass, jfloat);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_setPortraitRenderTop(JNIEnv*, jclass, jboolean);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_commitSettings(JNIEnv*, jclass);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_speedhackLimitermode(JNIEnv*, jclass, jint);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_captureGsDump(JNIEnv*, jclass, jint);
++	jboolean Java_kr_co_iefriends_pcsx2_NativeApp_saveStateToSlot(JNIEnv*, jclass, jint);
++	jboolean Java_kr_co_iefriends_pcsx2_NativeApp_loadStateFromSlot(JNIEnv*, jclass, jint);
++	jboolean Java_kr_co_iefriends_pcsx2_NativeApp_changeDisc(JNIEnv*, jclass, jstring);
++	jstring Java_kr_co_iefriends_pcsx2_NativeApp_loginAchievements(JNIEnv*, jclass, jstring, jstring);
++	void Java_kr_co_iefriends_pcsx2_NativeApp_logoutAchievements(JNIEnv*, jclass);
++	jstring Java_kr_co_iefriends_pcsx2_NativeApp_getLastBootError(JNIEnv*, jclass);
++}
++
++namespace
++{
++	std::mutex s_state_mutex;
++	std::string s_boot_state;     // save state to load while starting
++	std::string s_driver_info;    // what the renderer says about the graphics driver
++	std::atomic<bool> s_resume_on_stop{false};
++	std::atomic<bool> s_pause_requested{false};
++	std::atomic<bool> s_vm_started{false};
++	std::atomic<bool> s_error_reported{false};
++
++	void SetDriverInfo(std::string info)
++	{
++		std::lock_guard lock(s_state_mutex);
++		s_driver_info = std::move(info);
++	}
++
++	void InstallHooks()
++	{
++		g_a07_hooks.game_settings_path = [](u32 crc) { return A07::App::GameSettingsPath(crc); };
++		g_a07_hooks.game_settings_loaded = [](SettingsInterface& si) { A07::TranslateOldSettings(si); };
++		g_a07_hooks.find_files = [](const char* path, u32 flags, FileSystem::FindResultsArray* results) {
++			return A07::FindContentFiles(path, flags, results);
++		};
++		g_a07_hooks.vm_starting = []() {
++			SetDriverInfo({});
++			A07::App::OnVMStarting();
++		};
++		g_a07_hooks.vm_started = []() {
++			s_vm_started = true;
++			// The renderer is only reachable from its own thread.
++			MTGS::RunOnGSThread([]() {
++				if (g_gs_device)
++					SetDriverInfo(g_gs_device->GetDriverInfo());
++			});
++			A07::App::OnVMStarted();
++		};
++		g_a07_hooks.game_changed = [](const std::string& path, const std::string& serial, const std::string& title,
++									   u32 crc) {
++			A07::InvalidateBindings();
++			A07::App::OnGameChanged(path, serial, title, crc);
++		};
++		g_a07_hooks.error_message = [](const std::string& title, const std::string& message) {
++			s_error_reported = true;
++			A07::App::ReportError(title, message);
++		};
++		// Must not be null: it also tells the core's run loop that a stop may arrive while it waits
++		// for the screen.
++		g_a07_hooks.boot_save_state = []() {
++			std::lock_guard lock(s_state_mutex);
++			return std::exchange(s_boot_state, std::string());
++		};
++		g_a07_hooks.save_resume_on_stop = []() { return s_resume_on_stop.load(); };
++	}
++
++	std::string BiosFilePath(const std::string& file)
++	{
++		if (file.empty())
++			return {};
++		return Path::IsAbsolute(file) ? file : Path::Combine(EmuFolders::Bios, file);
++	}
++
++	/// An ARGB Bitmap from the core's RGBA pixels.
++	jobject MakeBitmap(JNIEnv* env, u32 width, u32 height, const std::vector<u32>& pixels)
++	{
++		if (width == 0 || height == 0 || pixels.size() < static_cast<size_t>(width) * height)
++			return nullptr;
++
++		std::vector<jint> argb(static_cast<size_t>(width) * height);
++		for (size_t i = 0; i < argb.size(); i++)
++		{
++			const u32 p = pixels[i];
++			argb[i] = static_cast<jint>(((p >> 24) << 24) | ((p & 0xFFu) << 16) | (((p >> 8) & 0xFFu) << 8) |
++										((p >> 16) & 0xFFu));
++		}
++
++		if (env->PushLocalFrame(16) != 0)
++			return nullptr;
++		jobject result = nullptr;
++		jintArray colors = env->NewIntArray(static_cast<jsize>(argb.size()));
++		jclass config_class = env->FindClass("android/graphics/Bitmap$Config");
++		jclass bitmap_class = env->FindClass("android/graphics/Bitmap");
++		if (colors && config_class && bitmap_class)
++		{
++			env->SetIntArrayRegion(colors, 0, static_cast<jsize>(argb.size()), argb.data());
++			jfieldID argb_field =
++				env->GetStaticFieldID(config_class, "ARGB_8888", "Landroid/graphics/Bitmap$Config;");
++			jmethodID create = A07::FindMethod(env, bitmap_class, "createBitmap",
++				"([IIILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;", true);
++			if (argb_field && create)
++			{
++				jobject config = env->GetStaticObjectField(config_class, argb_field);
++				result = env->CallStaticObjectMethod(bitmap_class, create, colors, static_cast<jint>(width),
++					static_cast<jint>(height), config);
++				if (A07::ClearException(env, "createBitmap"))
++					result = nullptr;
++			}
++		}
++		A07::ClearException(env, "Bitmap");
++		// The result is handed up out of the frame.
++		return env->PopLocalFrame(result);
++	}
++
++	jobjectArray EmptyArray(JNIEnv* env, const char* class_name)
++	{
++		jclass cls = A07::FindGlobalClass(env, class_name);
++		if (!cls)
++			return nullptr;
++		jobjectArray array = env->NewObjectArray(0, cls, nullptr);
++		env->DeleteGlobalRef(cls);
++		return array;
++	}
++
++	jobjectArray BindingArray(JNIEnv* env, std::span<const InputBindingInfo> bindings)
++	{
++		jclass cls = A07::FindGlobalClass(env, "xyz/aethersx2/android/InputBindingInfo");
++		jobjectArray array = env->NewObjectArray(static_cast<jsize>(bindings.size()), cls, nullptr);
++		for (size_t i = 0; array && i < bindings.size(); i++)
++		{
++			A07::LocalFrame frame(env, 16);
++			env->SetObjectArrayElement(array, static_cast<jsize>(i), A07::App::NewInputBindingInfo(env, bindings[i]));
++		}
++		env->DeleteGlobalRef(cls);
++		return array;
++	}
++
++	jobjectArray SettingArray(JNIEnv* env, std::span<const SettingInfo> settings)
++	{
++		jclass cls = A07::FindGlobalClass(env, "xyz/aethersx2/android/SettingInfo");
++		jobjectArray array = env->NewObjectArray(static_cast<jsize>(settings.size()), cls, nullptr);
++		for (size_t i = 0; array && i < settings.size(); i++)
++		{
++			A07::LocalFrame frame(env, 64);
++			env->SetObjectArrayElement(array, static_cast<jsize>(i), A07::App::NewSettingInfo(env, settings[i]));
++		}
++		env->DeleteGlobalRef(cls);
++		return array;
++	}
++
++	jobjectArray MemoryCardArray(JNIEnv* env, const std::vector<AvailableMcdInfo>& cards)
++	{
++		jclass cls = A07::FindGlobalClass(env, "xyz/aethersx2/android/MemoryCardInfo");
++		jobjectArray array = env->NewObjectArray(static_cast<jsize>(cards.size()), cls, nullptr);
++		for (size_t i = 0; array && i < cards.size(); i++)
++		{
++			A07::LocalFrame frame(env, 16);
++			env->SetObjectArrayElement(array, static_cast<jsize>(i), A07::App::NewMemoryCardInfo(env, cards[i]));
++		}
++		env->DeleteGlobalRef(cls);
++		return array;
++	}
++} // namespace
++
++// ---- Start-up ----
++
++A07_NATIVE(jboolean, initialize)(JNIEnv* env, jclass, jobject context, jstring arg1, jstring arg2, jstring arg3)
++{
++	static bool s_initialized = false;
++	if (s_initialized)
++	{
++		A07::App::Bind(env, context);
++		return JNI_TRUE;
++	}
++
++	// Everything below up to Bridge.prepare() uses the env we were handed: SDL, which the core's
++	// other threads attach through, is set up by prepare().
++	if (!A07::App::Bind(env, context))
++	{
++		Console.Error("A07: the app's classes could not be found");
++		return JNI_FALSE;
++	}
++	jmethodID prepare = A07::FindMethod(
++		env, A07::App::BridgeClass(), "prepare", "(Landroid/content/Context;Ljava/lang/String;)V", true);
++	jmethodID data_directory =
++		A07::FindMethod(env, A07::App::BridgeClass(), "dataDirectory", "()Ljava/lang/String;", true);
++	if (!prepare || !data_directory)
++		return JNI_FALSE;
++	env->CallStaticVoidMethod(A07::App::BridgeClass(), prepare, context, nullptr);
++	if (A07::ClearException(env, "Bridge.prepare"))
++		return JNI_FALSE;
++	const std::string data_dir = A07::ToString(
++		env, static_cast<jstring>(env->CallStaticObjectMethod(A07::App::BridgeClass(), data_directory)));
++	if (A07::ClearException(env, "Bridge.dataDirectory") || data_dir.empty())
++		return JNI_FALSE;
++
++	Console.WriteLn("A07: initialize('%s', '%s', '%s') data folder '%s'", A07::ToString(env, arg1).c_str(),
++		A07::ToString(env, arg2).c_str(), A07::ToString(env, arg3).c_str(), data_dir.c_str());
++
++	InstallHooks();
++
++	A07::LocalFrame frame(env, 8);
++	Java_kr_co_iefriends_pcsx2_NativeApp_initialize(env, nullptr, A07::ToJString(env, data_dir),
++		A07::ToJString(env, Path::Combine(data_dir, "bios")), 35);
++	if (A07::ClearException(env, "core initialize"))
++		return JNI_FALSE;
++
++	A07::SetBundledDriver(env);
++	A07::SyncSettings(env, true);
++	s_initialized = true;
++	return JNI_TRUE;
++}
++
++// ---- Running a game ----
++
++A07_NATIVE(void, runVMThread)(JNIEnv* env, jclass, jobject context, jstring first, jstring second)
++{
++	A07::App::Bind(env, context);
++
++	// One string is the game, the other (if any) is a save state to continue from.
++	std::string game;
++	std::string state;
++	for (const std::string& value : {A07::ToString(env, first), A07::ToString(env, second)})
++	{
++		if (value.empty())
++			continue;
++		if (value.size() > 4 && StringUtil::EndsWithNoCase(value, ".p2s"))
++			state = value;
++		else
++			game = value;
++	}
++
++	A07::SyncSettings(env, true);
++	s_pause_requested = false;
++	s_vm_started = false;
++	s_error_reported = false;
++	s_resume_on_stop = false;
++	{
++		std::lock_guard lock(s_state_mutex);
++		s_boot_state = state;
++	}
++
++	const jboolean ran = Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(env, nullptr, A07::ToJString(env, game));
++	{
++		std::lock_guard lock(s_state_mutex);
++		s_boot_state.clear();
++	}
++
++	// A game that never came up: say why, unless the core already did.
++	if (!s_vm_started && !s_error_reported && !s_stop_requested.load())
++	{
++		std::string error = ran ? A07::ToString(env, Java_kr_co_iefriends_pcsx2_NativeApp_getLastBootError(env, nullptr)) :
++								  std::string("This phone cannot run the emulator core.");
++		if (error.empty())
++			error = "The game could not be started.";
++		A07::App::ReportError("Unable to start", error);
++	}
++}
++
++A07_NATIVE(void, stopVMThreadLoop)(JNIEnv*, jclass, jboolean save_resume_state)
++{
++	s_resume_on_stop = save_resume_state == JNI_TRUE;
++	// Latched before anything else, so a stop that arrives while the game is still waiting for the
++	// screen is not lost.
++	s_stop_requested.store(true, std::memory_order_release);
++
++	const VMState state = VMManager::GetState();
++	if (state < VMState::Running || state > VMState::Stopping)
++		return;
++	if (state != VMState::Stopping)
++		VMManager::SetState(VMState::Stopping);
++	if (!s_execute_exit.load(std::memory_order_acquire) && Cpu)
++		Cpu->ExitExecution();
++	Host::RunOnCPUThread([]() { Host::RequestVMShutdown(false, false, false); });
++}
++
++A07_NATIVE(void, resetVM)(JNIEnv*, jclass)
++{
++	if (!VMManager::HasValidVM())
++		return;
++
++	// A reset made while the console runs is finished by the core's own loop, which this front end
++	// does not use. Pausing first lets it happen at once.
++	Host::RunOnCPUThread([]() {
++		if (!VMManager::HasValidVM())
++			return;
++		const bool was_running = VMManager::GetState() == VMState::Running;
++		if (was_running)
++			VMManager::SetPaused(true);
++		if (VMManager::GetState() != VMState::Paused)
++			return;
++		VMManager::RequestReset();
++		if (was_running && !s_stop_requested.load(std::memory_order_acquire))
++			VMManager::SetPaused(false);
++	});
++	if (!s_execute_exit.load(std::memory_order_acquire) && Cpu)
++		Cpu->ExitExecution();
++}
++
++A07_NATIVE(void, pauseVM)(JNIEnv* env, jclass, jboolean paused)
++{
++	s_pause_requested = paused == JNI_TRUE;
++	if (paused == JNI_TRUE)
++		Java_kr_co_iefriends_pcsx2_NativeApp_pause(env, nullptr);
++	else
++		Java_kr_co_iefriends_pcsx2_NativeApp_resume(env, nullptr);
++}
++
++A07_NATIVE(jboolean, isVMPaused)(JNIEnv*, jclass)
++{
++	return VMManager::HasValidVM() && (s_pause_requested.load() || VMManager::GetState() == VMState::Paused) ?
++	           JNI_TRUE :
++	           JNI_FALSE;
++}
++
++A07_NATIVE(void, changeSurface)(JNIEnv* env, jclass, jobject surface, jint width, jint height, jfloat refresh_rate)
++{
++	if (!surface)
++	{
++		Java_kr_co_iefriends_pcsx2_NativeApp_onNativeSurfaceDestroyed(env, nullptr);
++		return;
++	}
++	// Set before the surface, because the renderer reads it while it takes the window.
++	if (refresh_rate >= 20.0f)
++		Java_kr_co_iefriends_pcsx2_NativeApp_setDisplayRefreshRate(env, nullptr, refresh_rate);
++	Java_kr_co_iefriends_pcsx2_NativeApp_onNativeSurfaceChanged(env, nullptr, surface, width, height);
++}
++
++A07_NATIVE(jboolean, hasValidRenderSurface)(JNIEnv*, jclass)
++{
++	return s_window != nullptr ? JNI_TRUE : JNI_FALSE;
++}
++
++A07_NATIVE(void, setDisplayAlignment)(JNIEnv* env, jclass, jint alignment)
++{
++	const int top = A07::IntConstant(env, A07::App::LibraryClass(), "DISPLAY_ALIGNMENT_TOP_OR_LEFT", 1);
++	Java_kr_co_iefriends_pcsx2_NativeApp_setPortraitRenderTop(env, nullptr, alignment == top ? JNI_TRUE : JNI_FALSE);
++}
++
++A07_NATIVE(void, applySettings)(JNIEnv* env, jclass)
++{
++	A07::SyncSettings(env, true);
++	Java_kr_co_iefriends_pcsx2_NativeApp_commitSettings(env, nullptr);
++}
++
++A07_NATIVE(void, reloadGameSettings)(JNIEnv* env, jclass)
++{
++	A07::SyncSettings(env, true);
++	A07::InvalidateBindings();
++	if (!VMManager::HasValidVM())
++		return;
++	Host::RunOnCPUThread([]() {
++		if (VMManager::HasValidVM())
++			VMManager::ReloadGameSettings();
++	}, /*block=*/true);
++}
++
++A07_NATIVE(void, reloadPatches)(JNIEnv* env, jclass)
++{
++	A07::SyncSettings(env, true);
++	if (!VMManager::HasValidVM())
++		return;
++	// The list of enabled patches is part of the game's own settings file, so that is read again too.
++	Host::RunOnCPUThread([]() {
++		if (!VMManager::HasValidVM())
++			return;
++		if (!VMManager::ReloadGameSettings())
++			VMManager::ReloadPatches(true, true, true, true);
++	}, /*block=*/true);
++}
++
++A07_NATIVE(void, changeDisc)(JNIEnv* env, jclass, jstring path)
++{
++	if (Java_kr_co_iefriends_pcsx2_NativeApp_changeDisc(env, nullptr, path) != JNI_TRUE)
++		Host::AddOSDMessage("The disc could not be changed.", 5.0f);
++}
++
++// ---- Settings read back by the screens ----
++
++A07_NATIVE(jboolean, getBooleanSettingValue)(JNIEnv* env, jclass, jstring section, jstring key, jboolean fallback)
++{
++	A07::SyncSettings(env, false);
++	const std::string s = A07::ToString(env, section);
++	const std::string k = A07::ToString(env, key);
++	return Host::GetBoolSettingValue(s.c_str(), k.c_str(), fallback == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
++}
++
++A07_NATIVE(jint, getIntSettingValue)(JNIEnv* env, jclass, jstring section, jstring key, jint fallback)
++{
++	A07::SyncSettings(env, false);
++	const std::string s = A07::ToString(env, section);
++	const std::string k = A07::ToString(env, key);
++	return Host::GetIntSettingValue(s.c_str(), k.c_str(), fallback);
++}
++
++A07_NATIVE(jfloat, getFloatSettingValue)(JNIEnv* env, jclass, jstring section, jstring key, jfloat fallback)
++{
++	A07::SyncSettings(env, false);
++	const std::string s = A07::ToString(env, section);
++	const std::string k = A07::ToString(env, key);
++	return Host::GetFloatSettingValue(s.c_str(), k.c_str(), fallback);
++}
++
++A07_NATIVE(jstring, getStringSettingValue)(JNIEnv* env, jclass, jstring section, jstring key, jstring fallback)
++{
++	A07::SyncSettings(env, false);
++	const std::string s = A07::ToString(env, section);
++	const std::string k = A07::ToString(env, key);
++	const std::string d = A07::ToString(env, fallback);
++	return A07::ToJString(env, Host::GetStringSettingValue(s.c_str(), k.c_str(), d.c_str()));
++}
++
++A07_NATIVE(void, setDefaultSettings)(JNIEnv* env, jclass, jboolean)
++{
++	A07::ApplyScreenDefaults(env);
++}
++
++A07_NATIVE(jboolean, setDefaultSettingsForGame)(JNIEnv* env, jclass, jstring path, jboolean)
++{
++	// Not connected yet: the game's own settings are left as they are.
++	Console.WriteLn("A07: reset of a game's settings asked for '%s' (not connected yet)", A07::ToString(env, path).c_str());
++	return JNI_TRUE;
++}
++
++// ---- USB devices ----
++
++A07_NATIVE(jobjectArray, getUSBDeviceNames)(JNIEnv* env, jclass, jboolean display_names)
++{
++	std::vector<std::string> names;
++	for (const auto& [name, display_name] : USB::GetDeviceTypes())
++		names.emplace_back(display_names == JNI_TRUE ? display_name : name);
++	return A07::ToStringArray(env, names);
++}
++
++A07_NATIVE(jstring, getUSBDeviceDisplayName)(JNIEnv* env, jclass, jstring type)
++{
++	const char* name = USB::GetDeviceName(A07::ToString(env, type));
++	return name ? A07::ToJString(env, name) : nullptr;
++}
++
++A07_NATIVE(jobjectArray, getUSBDeviceSubtypes)(JNIEnv* env, jclass, jstring type)
++{
++	std::vector<std::string> names;
++	for (const char* name : USB::GetDeviceSubtypes(A07::ToString(env, type)))
++		names.emplace_back(name ? name : "");
++	return A07::ToStringArray(env, names);
++}
++
++A07_NATIVE(jobjectArray, getUSBDeviceBinds)(JNIEnv* env, jclass, jstring type, jint subtype, jboolean)
++{
++	return BindingArray(env, USB::GetDeviceBindings(A07::ToString(env, type), static_cast<u32>(std::max(subtype, 0))));
++}
++
++A07_NATIVE(jobjectArray, getUSBDeviceSettings)(JNIEnv* env, jclass, jstring type, jint subtype)
++{
++	return SettingArray(env, USB::GetDeviceSettings(A07::ToString(env, type), static_cast<u32>(std::max(subtype, 0))));
++}
++
++A07_NATIVE(void, setUSBDeviceBind)(JNIEnv*, jclass, jint port, jint bind, jfloat value)
++{
++	if (port >= 0 && static_cast<u32>(port) < USB::NUM_PORTS && bind >= 0)
++		USB::SetDeviceBindValue(static_cast<u32>(port), static_cast<u32>(bind), value);
++}
++
++// ---- Save states and screenshots ----
++
++A07_NATIVE(void, saveStateSlot)(JNIEnv* env, jclass, jint slot)
++{
++	if (Java_kr_co_iefriends_pcsx2_NativeApp_saveStateToSlot(env, nullptr, slot) != JNI_TRUE)
++	{
++		Host::AddOSDMessage(
++			"The state could not be saved. If the memory card was busy, let the game run a moment and try again.", 6.0f);
++	}
++}
++
++A07_NATIVE(void, loadStateSlot)(JNIEnv* env, jclass, jint slot)
++{
++	if (Java_kr_co_iefriends_pcsx2_NativeApp_loadStateFromSlot(env, nullptr, slot) != JNI_TRUE)
++		Host::AddOSDMessage("The state could not be loaded.", 6.0f);
++}
++
++A07_NATIVE(jobject, readSaveStateScreenshot)(JNIEnv* env, jclass, jstring path)
++{
++	u32 width = 0;
++	u32 height = 0;
++	std::vector<u32> pixels;
++	if (!SaveState_ReadScreenshot(A07::ToString(env, path), &width, &height, &pixels))
++		return nullptr;
++	return MakeBitmap(env, width, height, pixels);
++}
++
++A07_NATIVE(void, waitForSaveStateFlush)(JNIEnv*, jclass)
++{
++	VMManager::WaitForSaveStateFlush();
++}
++
++// ---- Speed and renderer ----
++
++A07_NATIVE(void, toggleLimiterMode)(JNIEnv* env, jclass, jint mode)
++{
++	const jclass library = A07::App::LibraryClass();
++	LimiterModeType requested;
++	if (mode == A07::IntConstant(env, library, "LIMITER_MODE_TURBO", 1))
++		requested = LimiterModeType::Turbo;
++	else if (mode == A07::IntConstant(env, library, "LIMITER_MODE_SLOWMO", 2))
++		requested = LimiterModeType::Slomo;
++	else if (mode == A07::IntConstant(env, library, "LIMITER_MODE_UNLIMITED", 3))
++		requested = LimiterModeType::Unlimited;
++	else
++		requested = LimiterModeType::Nominal;
++
++	// Asking for the mode that is already on turns it off. The core's own function does the rest
++	// (it knows which thread to run on, and about hardcore achievements).
++	const LimiterModeType target = VMManager::GetLimiterMode() == requested ? LimiterModeType::Nominal : requested;
++	Java_kr_co_iefriends_pcsx2_NativeApp_speedhackLimitermode(env, nullptr, static_cast<jint>(target));
++}
++
++A07_NATIVE(void, toggleSoftwareRenderer)(JNIEnv*, jclass)
++{
++	Host::RunOnCPUThread([]() {
++		if (VMManager::HasValidVM())
++			MTGS::ToggleSoftwareRendering();
++	});
++}
++
++A07_NATIVE(void, saveSingleFrameGSDump)(JNIEnv* env, jclass)
++{
++	Java_kr_co_iefriends_pcsx2_NativeApp_captureGsDump(env, nullptr, 1);
++}
++
++A07_NATIVE(void, addOSDMessage)(JNIEnv* env, jclass, jstring message, jfloat duration)
++{
++	Host::AddOSDMessage(A07::ToString(env, message), duration);
++}
++
++A07_NATIVE(void, addKeyedOSDMessage)(JNIEnv* env, jclass, jstring key, jstring message, jfloat duration)
++{
++	Host::AddKeyedOSDMessage(A07::ToString(env, key), A07::ToString(env, message), duration);
++}
++
++// ---- About ----
++
++A07_NATIVE(jstring, getDriverInfo)(JNIEnv* env, jclass)
++{
++	std::lock_guard lock(s_state_mutex);
++	return A07::ToJString(env, s_driver_info.empty() ? std::string("No game is running") : s_driver_info);
++}
++
++A07_NATIVE(jstring, getScmVersion)(JNIEnv* env, jclass)
++{
++	return A07::ToJString(env, BuildVersion::GitRev ? BuildVersion::GitRev : "unknown");
++}
++
++A07_NATIVE(jstring, getFullScmVersion)(JNIEnv* env, jclass)
++{
++	return A07::ToJString(env, std::string("A07 core ") + (BuildVersion::GitRev ? BuildVersion::GitRev : "unknown"));
++}
++
++A07_NATIVE(jlong, getCurrentSessionTime)(JNIEnv*, jclass)
++{
++	return VMManager::HasValidVM() ? static_cast<jlong>(VMManager::GetSessionPlayedTime()) : 0;
++}
++
++// ---- Memory cards ----
++
++A07_NATIVE(jobjectArray, getAvailableMemoryCards)(JNIEnv* env, jclass, jboolean include_in_use)
++{
++	A07::SyncSettings(env, false);
++	return MemoryCardArray(env, FileMcd_GetAvailableCards(include_in_use == JNI_TRUE));
++}
++
++A07_NATIVE(jobject, getMemoryCardInfo)(JNIEnv* env, jclass, jstring name)
++{
++	A07::SyncSettings(env, false);
++	const std::optional<AvailableMcdInfo> info = FileMcd_GetCardInfo(A07::ToString(env, name));
++	return info ? A07::App::NewMemoryCardInfo(env, *info) : nullptr;
++}
++
++A07_NATIVE(jboolean, createMemoryCard)(JNIEnv* env, jclass, jstring name, jint type, jint file_type)
++{
++	A07::SyncSettings(env, false);
++	return FileMcd_CreateNewCard(A07::ToString(env, name),
++			   static_cast<MemoryCardType>(A07::App::MemoryCardTypeFromJava(type)),
++			   static_cast<MemoryCardFileType>(A07::App::MemoryCardFileTypeFromJava(file_type))) ?
++	           JNI_TRUE :
++	           JNI_FALSE;
++}
++
++// ---- BIOS ----
++
++A07_NATIVE(jstring, getBIOSDescription)(JNIEnv* env, jclass, jstring file)
++{
++	A07::SyncSettings(env, false);
++	const std::string path = BiosFilePath(A07::ToString(env, file));
++	u32 version = 0;
++	u32 region = 0;
++	std::string description;
++	std::string zone;
++	if (path.empty() || !IsBIOS(path.c_str(), version, description, region, zone))
++		return nullptr;
++	return A07::ToJString(env, zone.empty() ? description : description + " (" + zone + ")");
++}
++
++A07_NATIVE(jboolean, isBIOSAvailable)(JNIEnv* env, jclass)
++{
++	A07::SyncSettings(env, false);
++	return IsBIOSAvailable(BiosFilePath(Host::GetBaseStringSettingValue("Filenames", "BIOS", ""))) ? JNI_TRUE : JNI_FALSE;
++}
++
++// ---- RetroAchievements ----
++
++A07_NATIVE(jboolean, cheevosLogin)(JNIEnv* env, jclass, jstring user, jstring password)
++{
++	jstring error = Java_kr_co_iefriends_pcsx2_NativeApp_loginAchievements(env, nullptr, user, password);
++	if (error)
++	{
++		Console.Error("A07: RetroAchievements login failed: %s", A07::ToString(env, error).c_str());
++		return JNI_FALSE;
++	}
++
++	// The core keeps the login token itself; the app's screens read these to show who is logged in.
++	const std::string now = std::to_string(static_cast<long long>(std::time(nullptr)));
++	A07::WritePreferences(env,
++		{"Achievements/Username", "s", A07::ToString(env, user), "Achievements/LoginTimestamp", "s", now,
++			"Achievements/LoginTokenTime", "s", now});
++	return JNI_TRUE;
++}
++
++A07_NATIVE(void, cheevosLogout)(JNIEnv* env, jclass)
++{
++	Java_kr_co_iefriends_pcsx2_NativeApp_logoutAchievements(env, nullptr);
++	A07::WritePreferences(env,
++		{"Achievements/Username", "r", "", "Achievements/LoginTimestamp", "r", "", "Achievements/LoginTokenTime", "r",
++			""});
++}
++
++A07_NATIVE(jboolean, isCheevosActive)(JNIEnv*, jclass)
++{
++	return Achievements::IsActive() ? JNI_TRUE : JNI_FALSE;
++}
++
++A07_NATIVE(jboolean, isCheevosChallengeModeActive)(JNIEnv*, jclass)
++{
++	return Achievements::IsHardcoreModeActive() ? JNI_TRUE : JNI_FALSE;
++}
++
++namespace
++{
++	Achievements::GameStats CurrentGameStats()
++	{
++		Achievements::GameStats stats;
++		if (!Achievements::GetCurrentGameStats(&stats))
++			stats = {};
++		return stats;
++	}
++} // namespace
++
++A07_NATIVE(jstring, getCheevoGameTitle)(JNIEnv* env, jclass)
++{
++	return A07::ToJString(env, CurrentGameStats().title);
++}
++
++A07_NATIVE(jstring, getCheevoGameIconPath)(JNIEnv* env, jclass)
++{
++	return A07::ToJString(env, CurrentGameStats().icon_path);
++}
++
++A07_NATIVE(jint, getCheevoCount)(JNIEnv*, jclass)
++{
++	return static_cast<jint>(CurrentGameStats().total_achievements);
++}
++
++A07_NATIVE(jint, getUnlockedCheevoCount)(JNIEnv*, jclass)
++{
++	return static_cast<jint>(CurrentGameStats().unlocked_achievements);
++}
++
++A07_NATIVE(jint, getCheevoPointsForGame)(JNIEnv*, jclass)
++{
++	return static_cast<jint>(CurrentGameStats().unlocked_points);
++}
++
++A07_NATIVE(jint, getCheevoMaximumPointsForGame)(JNIEnv*, jclass)
++{
++	return static_cast<jint>(CurrentGameStats().total_points);
++}
++
++A07_NATIVE(jobjectArray, getCheevoList)(JNIEnv* env, jclass)
++{
++	std::vector<Achievements::AchievementInfo> list;
++	if (!Achievements::GetCurrentAchievementList(&list))
++		list.clear();
++
++	jclass cls = A07::FindGlobalClass(env, "xyz/aethersx2/android/Achievement");
++	jobjectArray array = env->NewObjectArray(static_cast<jsize>(list.size()), cls, nullptr);
++	for (size_t i = 0; array && i < list.size(); i++)
++	{
++		A07::LocalFrame frame(env, 16);
++		const Achievements::AchievementInfo& info = list[i];
++		env->SetObjectArrayElement(array, static_cast<jsize>(i),
++			A07::App::NewAchievement(env, info.id, info.title, info.description, info.badge_path, info.points,
++				info.unlocked == 0));
++	}
++	env->DeleteGlobalRef(cls);
++	return array;
++}
++
++A07_NATIVE(jstring, getCheevoBadgeURL)(JNIEnv* env, jclass, jint)
++{
++	// Badges are fetched by the core and shown from their saved file.
++	return A07::ToJString(env, "");
++}
++
++// Leaderboards are not connected yet: the screens show them as empty.
++
++A07_NATIVE(jint, getLeaderboardCount)(JNIEnv*, jclass)
++{
++	return 0;
++}
++
++A07_NATIVE(jobjectArray, getLeaderboardList)(JNIEnv* env, jclass)
++{
++	return EmptyArray(env, "xyz/aethersx2/android/Leaderboard");
++}
++
++A07_NATIVE(jobjectArray, getLeaderboardEntryList)(JNIEnv* env, jclass, jint)
++{
++	return EmptyArray(env, "xyz/aethersx2/android/Leaderboard$Entry");
++}
+diff --git a/platforms/aether/cpp/a07_settings.cpp b/platforms/aether/cpp/a07_settings.cpp
+new file mode 100644
+index 0000000..bac956b
+--- /dev/null
++++ b/platforms/aether/cpp/a07_settings.cpp
+@@ -0,0 +1,328 @@
++// SPDX-FileCopyrightText: 2026 A07 port
++// SPDX-License-Identifier: GPL-3.0+
++
++// The app's saved settings are the source of truth. Whenever they change, the core's base settings
++// are rebuilt from them: the core's defaults, then the defaults this port needs on Android, then
++// everything the app saved (renaming what the old core called differently), then the app's folders.
++
++#include "a07_bridge.h"
++
++#include "common/Console.h"
++#include "common/Path.h"
++#include "common/SettingsInterface.h"
++#include "common/StringUtil.h"
++
++#include "Config.h"
++#include "Host.h"
++#include "VMManager.h"
++
++#include <algorithm>
++#include <atomic>
++#include <mutex>
++#include <optional>
++
++extern "C" void Java_kr_co_iefriends_pcsx2_NativeApp_setCustomVulkanDriver(
++	JNIEnv*, jclass, jstring, jstring, jstring, jstring);
++
++namespace
++{
++	std::mutex s_preferences_mutex;
++	A07::Preferences s_preferences;
++
++	std::mutex s_sync_mutex;
++	jlong s_synced_generation = -1;
++	std::atomic<bool> s_has_bundled_driver{false};
++
++	struct Folders
++	{
++		std::string data, save_states, memory_cards, covers, game_settings, input_profiles, cheats;
++	};
++
++	jmethodID BridgeMethod(JNIEnv* env, const char* name, const char* signature)
++	{
++		return A07::FindMethod(env, A07::App::BridgeClass(), name, signature, true);
++	}
++
++	std::vector<std::string> CallBridgeStrings(JNIEnv* env, const char* name)
++	{
++		A07::LocalFrame frame(env, 16);
++		jmethodID method = BridgeMethod(env, name, "(Landroid/content/Context;)[Ljava/lang/String;");
++		if (!method)
++			return {};
++		jobjectArray array = static_cast<jobjectArray>(
++			env->CallStaticObjectMethod(A07::App::BridgeClass(), method, A07::App::Context()));
++		if (A07::ClearException(env, name))
++			return {};
++		return A07::ToStringVector(env, array);
++	}
++
++	/// Changes whenever any saved setting does.
++	jlong PreferencesGeneration(JNIEnv* env)
++	{
++		jmethodID method = BridgeMethod(env, "preferencesGeneration", "(Landroid/content/Context;)J");
++		if (!method)
++			return -1;
++		const jlong value = env->CallStaticLongMethod(A07::App::BridgeClass(), method, A07::App::Context());
++		return A07::ClearException(env, "preferencesGeneration") ? -1 : value;
++	}
++
++	A07::Preferences ReadPreferences(JNIEnv* env)
++	{
++		A07::Preferences out;
++		const std::vector<std::string> triples = CallBridgeStrings(env, "readPreferences");
++		for (size_t i = 0; i + 2 < triples.size(); i += 3)
++		{
++			A07::Preference pref;
++			pref.type = triples[i + 1].empty() ? 's' : triples[i + 1][0];
++			if (pref.type == 'S')
++			{
++				for (const std::string_view item : StringUtil::SplitString(triples[i + 2], '\n', true))
++					pref.values.emplace_back(item);
++			}
++			else
++			{
++				pref.values.push_back(triples[i + 2]);
++			}
++			out.emplace(triples[i], std::move(pref));
++		}
++		return out;
++	}
++
++	Folders ReadFolders()
++	{
++		const auto parent = [](const std::string& path) {
++			return path.empty() ? std::string() : std::string(Path::GetDirectory(path));
++		};
++		Folders folders;
++		folders.data = EmuFolders::DataRoot;
++		folders.save_states = A07::App::SaveStateDirectory();
++		folders.memory_cards = parent(A07::App::MemoryCardPath("a07.ps2"));
++		folders.covers = A07::App::CoversDirectory();
++		folders.game_settings = parent(A07::App::GameSettingsPath(0));
++		folders.input_profiles = parent(A07::App::InputProfilePath("a07"));
++		folders.cheats = parent(A07::App::PatchPath(0));
++		return folders;
++	}
++
++	/// Defaults that differ from the desktop ones on this phone. Saved settings override them.
++	void ApplyAndroidDefaults(SettingsInterface& si)
++	{
++		si.SetBoolValue("EmuCore", "EnableFastBoot", true);
++		si.SetBoolValue("EmuCore", "EnableThreadPinning", true);
++		si.SetBoolValue("EmuCore/CPU/Recompiler", "EnableFastmem", true);
++		si.SetBoolValue("EmuCore/GS", "VsyncEnable", false);
++		si.SetIntValue("EmuCore/GS", "OverrideTextureBarriers", -1);
++		si.SetStringValue("SPU2/Output", "Backend", "Oboe");
++		si.SetBoolValue("Logging", "EnableSystemConsole", true);
++		si.SetBoolValue("Logging", "EnableTimestamps", true);
++		for (const char* key : {"OsdShowFPS", "OsdShowVPS", "OsdShowSpeed", "OsdShowResolution", "OsdShowGSStats",
++				 "OsdShowCPU", "OsdShowGPU", "OsdShowGPUStats", "OsdShowFrameTimes", "OsdShowHardwareInfo",
++				 "OsdShowVersion", "OsdShowSettings", "OsdShowInputs"})
++		{
++			si.SetBoolValue("EmuCore/GS", key, false);
++		}
++	}
++} // namespace
++
++void A07::SyncSettings(JNIEnv* env, bool force)
++{
++	// Java methods called below may call back into native code that syncs.
++	static thread_local bool t_syncing = false;
++	if (!env || !App::Context() || t_syncing)
++		return;
++	t_syncing = true;
++
++	const jlong generation = PreferencesGeneration(env);
++	bool needed = force;
++	if (!needed)
++	{
++		std::lock_guard lock(s_sync_mutex);
++		needed = (generation < 0 || generation != s_synced_generation);
++	}
++	if (!needed)
++	{
++		t_syncing = false;
++		return;
++	}
++
++	// Everything that calls Java happens before any lock is taken.
++	Preferences preferences = ReadPreferences(env);
++	const Folders folders = ReadFolders();
++
++	{
++		std::lock_guard sync_lock(s_sync_mutex);
++		auto settings_lock = Host::GetSettingsLock();
++		SettingsInterface* si = Host::Internal::GetBaseSettingsLayer();
++		if (si)
++		{
++			si->Clear();
++			VMManager::SetDefaultSettings(*si, true, true, true, true, false);
++			si->ClearSection("Hotkeys");
++			ApplyAndroidDefaults(*si);
++
++			for (const auto& [key, pref] : preferences)
++			{
++				const std::string::size_type split = key.rfind('/');
++				if (split == std::string::npos || split == 0 || split + 1 == key.size())
++					continue;
++				const std::string section = key.substr(0, split);
++				const std::string name = key.substr(split + 1);
++				if (pref.type == 'S')
++					si->SetStringList(section.c_str(), name.c_str(), pref.values);
++				else if (!pref.values.empty())
++					si->SetStringValue(section.c_str(), name.c_str(), pref.values.front().c_str());
++			}
++			TranslateOldSettings(*si);
++
++			// The app's own controller handling feeds the pads; the core must not open any itself.
++			si->SetBoolValue("InputSources", "SDL", false);
++			si->SetBoolValue("InputSources", "XInput", false);
++
++			// The packed driver is a Vulkan driver, so "Automatic" means Vulkan.
++			if (s_has_bundled_driver && si->GetIntValue("EmuCore/GS", "Renderer", static_cast<int>(GSRendererType::Auto)) ==
++											static_cast<int>(GSRendererType::Auto))
++			{
++				si->SetIntValue("EmuCore/GS", "Renderer", static_cast<int>(GSRendererType::VK));
++			}
++
++			const auto folder = [si](const char* key, const std::string& path) {
++				if (!path.empty())
++					si->SetStringValue("Folders", key, path.c_str());
++			};
++			if (!si->ContainsValue("Folders", "Bios") || preferences.find("Folders/Bios") == preferences.end())
++				folder("Bios", Path::Combine(folders.data, "bios"));
++			folder("Savestates", folders.save_states);
++			folder("MemoryCards", folders.memory_cards);
++			folder("Covers", folders.covers);
++			folder("GameSettings", folders.game_settings);
++			folder("InputProfiles", folders.input_profiles);
++			folder("Cheats", folders.cheats);
++
++			// The achievements login name is kept with the login token, outside the app's settings.
++			if (SettingsInterface* secrets = Host::Internal::GetSecretsSettingsLayer())
++			{
++				const std::string user = secrets->GetStringValue("Achievements", "Username", "");
++				if (!user.empty())
++					si->SetStringValue("Achievements", "Username", user.c_str());
++			}
++
++			EmuFolders::LoadConfig(*si);
++			EmuFolders::EnsureFoldersExist();
++		}
++		s_synced_generation = generation;
++	}
++	{
++		std::lock_guard lock(s_preferences_mutex);
++		s_preferences = std::move(preferences);
++	}
++	InvalidateBindings();
++	t_syncing = false;
++}
++
++A07::Preferences A07::GetPreferences()
++{
++	std::lock_guard lock(s_preferences_mutex);
++	return s_preferences;
++}
++
++std::string A07::PreferenceString(const std::string& key)
++{
++	std::lock_guard lock(s_preferences_mutex);
++	const auto it = s_preferences.find(key);
++	return (it != s_preferences.end() && !it->second.values.empty()) ? it->second.values.front() : std::string();
++}
++
++void A07::WritePreferences(JNIEnv* env, const std::vector<std::string>& triples)
++{
++	if (triples.empty())
++		return;
++	LocalFrame frame(env, 16);
++	jmethodID method = BridgeMethod(env, "writePreferences", "(Landroid/content/Context;[Ljava/lang/String;)V");
++	if (!method)
++		return;
++	env->CallStaticVoidMethod(App::BridgeClass(), method, App::Context(), ToStringArray(env, triples));
++	ClearException(env, "writePreferences");
++}
++
++void A07::TranslateOldSettings(SettingsInterface& si)
++{
++	// Each rule only fires when the old name is present, which only the app's own screens write.
++	const auto old_int = [&si](const char* section, const char* key) -> std::optional<int> {
++		std::string value;
++		if (!si.GetStringValue(section, key, &value) || value.empty())
++			return std::nullopt;
++		if (value == "true")
++			return 1;
++		if (value == "false")
++			return 0;
++		return StringUtil::FromChars<int>(value);
++	};
++
++	static constexpr const char* REC = "EmuCore/CPU/Recompiler";
++	if (const std::optional<int> mode = old_int(REC, "FPUClampMode"))
++	{
++		si.SetBoolValue(REC, "fpuOverflow", *mode >= 1);
++		si.SetBoolValue(REC, "fpuExtraOverflow", *mode >= 2);
++		si.SetBoolValue(REC, "fpuFullMode", *mode >= 3);
++	}
++	for (const char* unit : {"vu0", "vu1"})
++	{
++		const std::string old_name = (unit[2] == '0') ? "VU0ClampMode" : "VU1ClampMode";
++		if (const std::optional<int> mode = old_int(REC, old_name.c_str()))
++		{
++			si.SetBoolValue(REC, (std::string(unit) + "Overflow").c_str(), *mode >= 1);
++			si.SetBoolValue(REC, (std::string(unit) + "ExtraOverflow").c_str(), *mode >= 2);
++			si.SetBoolValue(REC, (std::string(unit) + "SignOverflow").c_str(), *mode >= 3);
++		}
++	}
++	if (const std::optional<int> value = old_int(REC, "fpuCorrectAddSub"))
++		si.SetBoolValue(REC, "fpuGuardedAddSub", *value != 0);
++
++	static constexpr const char* GS = "EmuCore/GS";
++	if (const std::optional<int> value = old_int(GS, "mipmap_hw"))
++		si.SetBoolValue(GS, "hw_mipmap", *value != 0);
++	std::string text;
++	if (si.GetStringValue(GS, "osd_scale", &text) && !text.empty())
++		si.SetStringValue(GS, "OsdScale", text.c_str());
++	if (const std::optional<int> value = old_int(GS, "OsdShowVersionInfo"))
++		si.SetBoolValue(GS, "OsdShowVersion", *value != 0);
++	if (const std::optional<int> value = old_int(GS, "OsdShowMessages"))
++		si.SetIntValue(GS, "OsdMessagesPos", static_cast<int>(*value != 0 ? OsdOverlayPos::TopLeft : OsdOverlayPos::None));
++	if (const std::optional<int> value = old_int(GS, "UserHacks_TriFilter"))
++		si.SetIntValue(GS, "TriFilter", *value);
++
++	if (const std::optional<int> value = old_int("SPU2/Mixing", "FinalVolume"))
++	{
++		const int volume = std::clamp(*value, 0, 200);
++		si.SetIntValue("SPU2/Output", "StandardVolume", volume);
++		si.SetIntValue("SPU2/Output", "FastForwardVolume", volume);
++	}
++	if (const std::optional<int> value = old_int("SPU2/Output", "Latency"))
++		si.SetIntValue("SPU2/Output", "BufferMS", std::clamp(*value, 15, 500));
++	if (si.GetStringValue("SPU2/Output", "SynchMode", &text) && !text.empty())
++	{
++		const bool off = (text == "2" || StringUtil::Strcasecmp(text.c_str(), "None") == 0 ||
++			StringUtil::Strcasecmp(text.c_str(), "NoSync") == 0);
++		si.SetStringValue("SPU2/Output", "SyncMode", off ? "Disabled" : "TimeStretch");
++	}
++}
++
++void A07::ApplyScreenDefaults(JNIEnv* env)
++{
++	WritePreferences(env, CallBridgeStrings(env, "screenDefaults"));
++	SyncSettings(env, true);
++}
++
++void A07::SetBundledDriver(JNIEnv* env)
++{
++	const std::vector<std::string> driver = CallBridgeStrings(env, "bundledDriver");
++	if (driver.size() != 4)
++	{
++		Console.Warning("A07: no graphics driver packed into the app; using the phone's own");
++		return;
++	}
++	LocalFrame frame(env, 8);
++	Java_kr_co_iefriends_pcsx2_NativeApp_setCustomVulkanDriver(env, nullptr, ToJString(env, driver[0]),
++		ToJString(env, driver[1]), ToJString(env, driver[2]), ToJString(env, driver[3]));
++	s_has_bundled_driver = true;
++}
+diff --git a/platforms/aether/java/a07/bridge/Bridge.java b/platforms/aether/java/a07/bridge/Bridge.java
+new file mode 100644
+index 0000000..3962bec
+--- /dev/null
++++ b/platforms/aether/java/a07/bridge/Bridge.java
+@@ -0,0 +1,399 @@
++// SPDX-License-Identifier: GPL-3.0+
++// A07: the Java half of the bridge between the AetherSX2 screens and this core.
++// Native code calls these; the screens never see this class.
++
++package a07.bridge;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.content.res.AssetManager;
++import android.content.res.XmlResourceParser;
++import android.util.Log;
++
++import org.json.JSONObject;
++import org.libsdl.app.SDL;
++import org.xmlpull.v1.XmlPullParser;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.atomic.AtomicLong;
++
++import xyz.aethersx2.android.FileHelper;
++import xyz.aethersx2.android.NativeLibrary;
++
++public final class Bridge {
++    private static final String TAG = "A07Bridge";
++
++    /** The package name the app's own resources were built under. */
++    private static final String ORIGINAL_PACKAGE = "xyz.aethersx2.android";
++
++    /** APK asset folder with the core's data files; copied to <data folder>/resources. */
++    private static final String ASSET_RESOURCES = "a07res";
++    /** APK asset folder with the graphics driver pack (meta.json plus library), if one was packed. */
++    private static final String ASSET_DRIVER = "a07driver";
++
++    private static final String[] SETTING_SCREENS = {
++        "achievements_preferences", "advanced_preferences", "audio_preferences",
++        "controller_preferences", "general_preferences", "graphics_preferences",
++        "memory_card_preferences", "system_preferences", "touchscreen_controller_preferences",
++    };
++
++    private static volatile Context sContext;
++
++    private Bridge() {}
++
++    public static Context context() {
++        return sContext;
++    }
++
++    private static volatile String sDataDirectory;
++
++    /** The folder holding the player's data (settings, saves, BIOS), as chosen by prepare(). */
++    public static String dataDirectory() {
++        return sDataDirectory;
++    }
++
++    /**
++     * Called once from native initialize, before the core starts. A null or empty dataDirectory means
++     * "ask the app", which is what the app's own screens use.
++     */
++    public static void prepare(Context context, String dataDirectory) {
++        sContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
++
++        if (dataDirectory == null || dataDirectory.isEmpty()) {
++            try {
++                dataDirectory = NativeLibrary.getDataDirectory();
++            } catch (Throwable t) {
++                Log.w(TAG, "The app could not say where its data is", t);
++            }
++        }
++        if (dataDirectory == null || dataDirectory.isEmpty()) {
++            File external = sContext.getExternalFilesDir(null);
++            dataDirectory = (external != null ? external : sContext.getFilesDir()).getAbsolutePath();
++        }
++        sDataDirectory = dataDirectory;
++
++        try {
++            // The core attaches its own threads to Java through SDL's helper, which has to be told
++            // about the Java side first.
++            SDL.setupJNI();
++        } catch (Throwable t) {
++            Log.e(TAG, "SDL setup failed", t);
++        }
++
++        try {
++            String stamp = installStamp(sContext);
++            File resources = new File(dataDirectory, "resources");
++            File marker = new File(resources, ".a07-install");
++            if (!stamp.equals(readText(marker))) {
++                copyAssetTree(sContext.getAssets(), ASSET_RESOURCES, resources);
++                writeText(marker, stamp);
++            }
++        } catch (Throwable t) {
++            Log.e(TAG, "Could not copy the core's data files", t);
++        }
++    }
++
++    /**
++     * Unpacks the graphics driver packed into the APK into private storage (Android only allows code
++     * to be loaded from there). Returns {driver folder/, library name, cache folder/, hook library
++     * folder} or an empty array when no driver was packed.
++     */
++    public static String[] bundledDriver(Context context) {
++        try {
++            AssetManager assets = context.getAssets();
++            String[] names = assets.list(ASSET_DRIVER);
++            if (names == null || names.length == 0)
++                return new String[0];
++
++            File dir = new File(new File(context.getFilesDir(), "drivers"), "bundled");
++            File marker = new File(dir, ".a07-install");
++            String stamp = installStamp(context);
++            if (!stamp.equals(readText(marker))) {
++                deleteTree(dir);
++                copyAssetTree(assets, ASSET_DRIVER, dir);
++                writeText(marker, stamp);
++            }
++
++            String meta = readText(new File(dir, "meta.json"));
++            String library = meta == null ? "" : new JSONObject(meta).optString("libraryName", "");
++            if (library.isEmpty() || !new File(dir, library).isFile()) {
++                Log.e(TAG, "The packed driver has no usable meta.json/library");
++                return new String[0];
++            }
++            File cache = new File(dir, "cache");
++            if (!cache.isDirectory() && !cache.mkdirs())
++                Log.w(TAG, "Could not make the driver cache folder");
++            return new String[] {
++                dir.getAbsolutePath() + "/",
++                library,
++                cache.getAbsolutePath() + "/",
++                context.getApplicationInfo().nativeLibraryDir,
++            };
++        } catch (Throwable t) {
++            Log.e(TAG, "Could not prepare the packed driver", t);
++            return new String[0];
++        }
++    }
++
++    private static SharedPreferences preferences(Context context) {
++        // The same file androidx.preference calls the default shared preferences.
++        return context.getSharedPreferences(context.getPackageName() + "_preferences", Context.MODE_PRIVATE);
++    }
++
++    private static final AtomicLong sGeneration = new AtomicLong();
++    // Kept here because the preferences object only holds its listeners weakly.
++    private static SharedPreferences.OnSharedPreferenceChangeListener sListener;
++
++    /** A number that changes whenever any saved setting does. */
++    public static synchronized long preferencesGeneration(Context context) {
++        if (sListener == null) {
++            sListener = (changed, key) -> sGeneration.incrementAndGet();
++            preferences(context).registerOnSharedPreferenceChangeListener(sListener);
++        }
++        return sGeneration.get();
++    }
++
++    /**
++     * Every saved setting as triples {key, type, value}. Types: b boolean, i int, l long, f float,
++     * s string, S string set (one value per line).
++     */
++    public static String[] readPreferences(Context context) {
++        List<String> out = new ArrayList<>();
++        for (Map.Entry<String, ?> entry : preferences(context).getAll().entrySet()) {
++            Object value = entry.getValue();
++            String type;
++            String text;
++            if (value instanceof Boolean) {
++                type = "b";
++                text = ((Boolean) value) ? "true" : "false";
++            } else if (value instanceof Integer) {
++                type = "i";
++                text = value.toString();
++            } else if (value instanceof Long) {
++                type = "l";
++                text = value.toString();
++            } else if (value instanceof Float) {
++                type = "f";
++                text = value.toString();
++            } else if (value instanceof String) {
++                type = "s";
++                text = (String) value;
++            } else if (value instanceof Set) {
++                type = "S";
++                StringBuilder joined = new StringBuilder();
++                for (Object item : (Set<?>) value) {
++                    if (joined.length() > 0)
++                        joined.append('\n');
++                    joined.append(item);
++                }
++                text = joined.toString();
++            } else {
++                continue;
++            }
++            out.add(entry.getKey());
++            out.add(type);
++            out.add(text);
++        }
++        return out.toArray(new String[0]);
++    }
++
++    /** Applies triples {key, type, value}; type r removes the key. */
++    public static void writePreferences(Context context, String[] triples) {
++        SharedPreferences.Editor editor = preferences(context).edit();
++        for (int i = 0; i + 2 < triples.length; i += 3) {
++            String key = triples[i];
++            String type = triples[i + 1];
++            String value = triples[i + 2];
++            try {
++                switch (type) {
++                    case "b": editor.putBoolean(key, Boolean.parseBoolean(value)); break;
++                    case "i": editor.putInt(key, Integer.parseInt(value)); break;
++                    case "l": editor.putLong(key, Long.parseLong(value)); break;
++                    case "f": editor.putFloat(key, Float.parseFloat(value)); break;
++                    case "s": editor.putString(key, value); break;
++                    case "S": {
++                        java.util.HashSet<String> set = new java.util.HashSet<>();
++                        if (!value.isEmpty())
++                            java.util.Collections.addAll(set, value.split("\n"));
++                        editor.putStringSet(key, set);
++                        break;
++                    }
++                    case "r": editor.remove(key); break;
++                    default: break;
++                }
++            } catch (NumberFormatException e) {
++                Log.w(TAG, "Ignoring bad value for " + key + ": " + value);
++            }
++        }
++        editor.commit();
++        // Do not wait for the listener, which runs later when this is not the main thread.
++        sGeneration.incrementAndGet();
++    }
++
++    /** The default of every setting on the app's global screens, as triples for writePreferences. */
++    public static String[] screenDefaults(Context context) {
++        List<String> out = new ArrayList<>();
++        for (String screen : SETTING_SCREENS) {
++            int id = context.getResources().getIdentifier(screen, "xml", context.getPackageName());
++            if (id == 0)
++                id = context.getResources().getIdentifier(screen, "xml", ORIGINAL_PACKAGE);
++            if (id == 0) {
++                Log.w(TAG, "Settings screen not found: " + screen);
++                continue;
++            }
++            try {
++                readScreenDefaults(context, id, out);
++            } catch (Throwable t) {
++                Log.w(TAG, "Could not read " + screen, t);
++            }
++        }
++        return out.toArray(new String[0]);
++    }
++
++    private static void readScreenDefaults(Context context, int id, List<String> out) throws Exception {
++        final String android = "http://schemas.android.com/apk/res/android";
++        final String app = "http://schemas.android.com/apk/res-auto";
++        XmlResourceParser parser = context.getResources().getXml(id);
++        try {
++            for (int event = parser.getEventType(); event != XmlPullParser.END_DOCUMENT; event = parser.next()) {
++                if (event != XmlPullParser.START_TAG)
++                    continue;
++                String key = parser.getAttributeValue(android, "key");
++                String ns = android;
++                if (key == null)
++                    key = parser.getAttributeValue(app, "key");
++                String value = parser.getAttributeValue(android, "defaultValue");
++                if (value == null) {
++                    value = parser.getAttributeValue(app, "defaultValue");
++                    ns = app;
++                }
++                // Only keys in the "Section/Key" form are emulator settings.
++                if (key == null || value == null || key.indexOf('/') < 0)
++                    continue;
++                int reference = parser.getAttributeResourceValue(ns, "defaultValue", 0);
++                if (reference != 0)
++                    value = context.getResources().getString(reference);
++
++                String tag = parser.getName();
++                String type;
++                if (tag.contains("Switch") || tag.contains("CheckBox"))
++                    type = "b";
++                else if (tag.contains("Float"))
++                    type = "f";
++                else if (tag.contains("SeekBar") || tag.contains("IntSpinBox"))
++                    type = "i";
++                else
++                    type = "s";
++                out.add(key);
++                out.add(type);
++                out.add(value);
++            }
++        } finally {
++            parser.close();
++        }
++    }
++
++    /**
++     * Lists a folder through the app's own file helper, so the paths look exactly like the ones the
++     * screens store. Returns quadruples {path, size, modified time, flags}.
++     */
++    public static String[] findFiles(Context context, String path, boolean recursive) {
++        try {
++            int flags = constant("FILESYSTEM_FIND_FILES") | constant("FILESYSTEM_FIND_HIDDEN_FILES");
++            if (recursive)
++                flags |= constant("FILESYSTEM_FIND_RECURSIVE");
++            FileHelper.FindResult[] results = new FileHelper(context).findFiles(path, flags);
++            if (results == null)
++                return new String[0];
++            String[] out = new String[results.length * 4];
++            for (int i = 0; i < results.length; i++) {
++                out[i * 4] = results[i].name;
++                out[i * 4 + 1] = Long.toString(results[i].size);
++                out[i * 4 + 2] = Long.toString(results[i].modifiedTime);
++                out[i * 4 + 3] = Integer.toString(results[i].flags);
++            }
++            return out;
++        } catch (Throwable t) {
++            Log.e(TAG, "Could not list " + path, t);
++            return new String[0];
++        }
++    }
++
++    /** Read through reflection: a constant compiled in from a stand-in class could be wrong. */
++    private static int constant(String name) throws ReflectiveOperationException {
++        return FileHelper.class.getField(name).getInt(null);
++    }
++
++    /** Controller rumble from the running game, handled by the native side's bindings. */
++    public static native void rumble(int pad, int largeMotor, int smallMotor);
++
++    private static String installStamp(Context context) throws Exception {
++        return Long.toString(context.getPackageManager().getPackageInfo(context.getPackageName(), 0).lastUpdateTime);
++    }
++
++    private static void copyAssetTree(AssetManager assets, String source, File target) throws IOException {
++        String[] children = assets.list(source);
++        if (children != null && children.length > 0) {
++            if (!target.isDirectory() && !target.mkdirs())
++                throw new IOException("Cannot make " + target);
++            for (String child : children)
++                copyAssetTree(assets, source + "/" + child, new File(target, child));
++            return;
++        }
++        File parent = target.getParentFile();
++        if (parent != null && !parent.isDirectory() && !parent.mkdirs())
++            throw new IOException("Cannot make " + parent);
++        File temporary = new File(target.getPath() + ".tmp");
++        try (InputStream in = assets.open(source); OutputStream out = new FileOutputStream(temporary)) {
++            byte[] buffer = new byte[65536];
++            int read;
++            while ((read = in.read(buffer)) > 0)
++                out.write(buffer, 0, read);
++        }
++        if (!temporary.renameTo(target))
++            throw new IOException("Cannot write " + target);
++    }
++
++    private static void deleteTree(File file) {
++        File[] children = file.listFiles();
++        if (children != null) {
++            for (File child : children)
++                deleteTree(child);
++        }
++        if (file.exists() && !file.delete())
++            Log.w(TAG, "Could not delete " + file);
++    }
++
++    private static String readText(File file) {
++        if (!file.isFile())
++            return null;
++        try (InputStream in = new java.io.FileInputStream(file)) {
++            byte[] data = new byte[(int) Math.min(file.length(), 1 << 20)];
++            int total = 0;
++            while (total < data.length) {
++                int read = in.read(data, total, data.length - total);
++                if (read < 0)
++                    break;
++                total += read;
++            }
++            return new String(data, 0, total, StandardCharsets.UTF_8);
++        } catch (IOException e) {
++            return null;
++        }
++    }
++
++    private static void writeText(File file, String text) throws IOException {
++        try (OutputStream out = new FileOutputStream(file)) {
++            out.write(text.getBytes(StandardCharsets.UTF_8));
++        }
++    }
++}
+diff --git a/platforms/aether/java/kr/co/iefriends/pcsx2/NativeApp.java b/platforms/aether/java/kr/co/iefriends/pcsx2/NativeApp.java
+new file mode 100644
+index 0000000..4bba1f8
+--- /dev/null
++++ b/platforms/aether/java/kr/co/iefriends/pcsx2/NativeApp.java
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: GPL-3.0+
++// A07: a stand-in for ARMSX2's NativeApp class in the AetherSX2 build. The core's Android code
++// calls these static methods by name; everything else of ARMSX2's class is not needed here.
++
++package kr.co.iefriends.pcsx2;
++
++import android.content.Context;
++import android.net.Uri;
++import android.os.ParcelFileDescriptor;
++
++import java.io.File;
++
++import a07.bridge.Bridge;
++import xyz.aethersx2.android.NativeLibrary;
++
++public final class NativeApp {
++    private NativeApp() {}
++
++    public static void vmSetPaused(boolean paused) {
++        // The screens track the pause state themselves.
++    }
++
++    public static void onPadRumble(int pad, int largeMotor, int smallMotor) {
++        // Native makes no exception check after this call, so nothing may escape.
++        try {
++            Bridge.rumble(pad, largeMotor, smallMotor);
++        } catch (Throwable ignored) {
++        }
++    }
++
++    public static void playSound(String path) {
++        try {
++            NativeLibrary.playSoundAsync(path);
++        } catch (Throwable ignored) {
++        }
++    }
++
++    public static void onAutoTuneCommitted(String serial, String section, String key, String value) {
++    }
++
++    public static void onAutoTuneDisplayScale(int value) {
++    }
++
++    private static Context context() {
++        return Bridge.context();
++    }
++
++    public static int openContentUri(String uriString) {
++        Context context = context();
++        if (context == null)
++            return -1;
++        try {
++            ParcelFileDescriptor descriptor =
++                context.getContentResolver().openFileDescriptor(Uri.parse(uriString), "r");
++            if (descriptor != null)
++                return descriptor.detachFd();
++        } catch (Exception ignored) {
++        }
++        return -1;
++    }
++
++    public static boolean createDirectoryPath(String path) {
++        if (path == null || path.isEmpty())
++            return false;
++        try {
++            File directory = new File(path);
++            if (directory.isDirectory())
++                return true;
++            directory.mkdirs();
++            return directory.isDirectory();
++        } catch (Throwable t) {
++            return false;
++        }
++    }
++
++    public static boolean createFilePath(String path) {
++        if (path == null || path.isEmpty())
++            return false;
++        try {
++            File file = new File(path);
++            if (file.isFile())
++                return true;
++            File parent = file.getParentFile();
++            if (parent != null && !parent.isDirectory())
++                parent.mkdirs();
++            return file.createNewFile() || file.isFile();
++        } catch (Throwable t) {
++            return false;
++        }
++    }
++
++    public static String[] findSiblingChds(String uriString) {
++        Context context = context();
++        return context != null
++            ? ContentChdFiles.findSiblings(context.getContentResolver(), Uri.parse(uriString))
++            : new String[0];
++    }
++}
+diff --git a/platforms/aether/stubs/xyz/aethersx2/android/FileHelper.java b/platforms/aether/stubs/xyz/aethersx2/android/FileHelper.java
+new file mode 100644
+index 0000000..6f40edb
+--- /dev/null
++++ b/platforms/aether/stubs/xyz/aethersx2/android/FileHelper.java
+@@ -0,0 +1,22 @@
++// Compile-time stand-in only. It is never packaged: the real class is in the user's own app.
++package xyz.aethersx2.android;
++
++import android.content.Context;
++
++public class FileHelper {
++    public static class FindResult {
++        public String name;
++        public String relativeName;
++        public long size;
++        public long modifiedTime;
++        public int flags;
++    }
++
++    public FileHelper(Context context) {
++        throw new UnsupportedOperationException();
++    }
++
++    public FindResult[] findFiles(String path, int flags) {
++        throw new UnsupportedOperationException();
++    }
++}
+diff --git a/platforms/aether/stubs/xyz/aethersx2/android/NativeLibrary.java b/platforms/aether/stubs/xyz/aethersx2/android/NativeLibrary.java
+new file mode 100644
+index 0000000..b2abd06
+--- /dev/null
++++ b/platforms/aether/stubs/xyz/aethersx2/android/NativeLibrary.java
+@@ -0,0 +1,12 @@
++// Compile-time stand-in only. It is never packaged: the real class is in the user's own app.
++package xyz.aethersx2.android;
++
++public class NativeLibrary {
++    public static String getDataDirectory() {
++        throw new UnsupportedOperationException();
++    }
++
++    public static boolean playSoundAsync(String path) {
++        throw new UnsupportedOperationException();
++    }
++}
+diff --git a/platforms/android/app/src/main/cpp/CMakeLists.txt b/platforms/android/app/src/main/cpp/CMakeLists.txt
+index d166dbe..86c314f 100644
+--- a/platforms/android/app/src/main/cpp/CMakeLists.txt
++++ b/platforms/android/app/src/main/cpp/CMakeLists.txt
+@@ -328,6 +328,27 @@ add_library(emucore SHARED
+ 	remote_play_upnp.cpp
+ )
+ 
++# The bridge that lets the AetherSX2 screens drive this core (platforms/aether). Off unless asked for
++# (-DA07_AETHER_BRIDGE=ON, or the environment variable of the same name), so the plain ARMSX2 app is
++# built exactly as before.
++option(A07_AETHER_BRIDGE "Build the bridge for the AetherSX2 screens" OFF)
++if(NOT "$ENV{A07_AETHER_BRIDGE}" STREQUAL "")
++	set(A07_AETHER_BRIDGE ON)
++endif()
++if(A07_AETHER_BRIDGE)
++	set(A07_AETHER_CPP "${ARMSX2_ROOT}/platforms/aether/cpp")
++	target_sources(emucore PRIVATE
++		"${A07_AETHER_CPP}/a07_jni.cpp"
++		"${A07_AETHER_CPP}/a07_app.cpp"
++		"${A07_AETHER_CPP}/a07_settings.cpp"
++		"${A07_AETHER_CPP}/a07_input.cpp"
++		"${A07_AETHER_CPP}/a07_gamelist.cpp"
++		"${A07_AETHER_CPP}/a07_native.cpp"
++	)
++	target_include_directories(emucore PRIVATE "${A07_AETHER_CPP}")
++	message(STATUS "A07: building the AetherSX2 bridge")
++endif()
++
+ # Android before 10 (API 29) has no ELF TLS. Its linker ignores R_AARCH64_TLSDESC, so the descriptor
+ # stays zero and the first thread_local access calls address 0 (armSetAsmPtr in VifUnpackSSE_Init,
+ # at every game start). A build whose minimum API is below 29 must use emulated TLS.
+diff --git a/platforms/android/app/src/main/cpp/native-lib.cpp b/platforms/android/app/src/main/cpp/native-lib.cpp
+index 6bfc253..448952f 100644
+--- a/platforms/android/app/src/main/cpp/native-lib.cpp
++++ b/platforms/android/app/src/main/cpp/native-lib.cpp
+@@ -61,6 +61,7 @@
+ #include "Achievements.h"
+ #include "common/Error.h"
+ #include "common/HTTPDownloaderAndroid.h"
++#include "common/A07Hooks.h"
+ #include "Host.h"
+ #include "PerGameOverrides.h"
+ #include "ImGui/FullscreenUI.h"
+@@ -3920,6 +3921,9 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
+             10.0f);
+     }
+ 
++    if (g_a07_hooks.game_changed)
++        g_a07_hooks.game_changed(disc_path, disc_serial, title, disc_crc);
++
+     // The GS device is not open on the first call (disc identified), so the notice is not due yet.
+     // It is on the call when the game's own program starts.
+     if (game_loaded) {
+@@ -4141,8 +4145,18 @@ Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv *env, jclass clazz,
+     }
+ 
+     // Wait for Android surface before opening GS
+-    while (!s_window)
++    while (!s_window && !(g_a07_hooks.boot_save_state && s_stop_requested.load(std::memory_order_acquire)))
+         usleep(10000);
++    if (g_a07_hooks.boot_save_state)
++    {
++        if (s_stop_requested.load(std::memory_order_acquire))
++        {
++            VMManager::Internal::CPUThreadShutdown();
++            CloseCPUThreadQueue();
++            return false;
++        }
++        boot_params.save_state = g_a07_hooks.boot_save_state();
++    }
+ 
+     VMManager::ApplySettings();
+     Console.WriteLnFmt(
+@@ -4251,7 +4265,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv *env, jclass clazz,
+             }
+         }
+         ////
+-        VMManager::Shutdown(false);
++        VMManager::Shutdown(g_a07_hooks.save_resume_on_stop && g_a07_hooks.save_resume_on_stop());
+     }
+     else
+     {
+@@ -5224,6 +5238,8 @@ void Host::ReportErrorAsync(const std::string_view title, const std::string_view
+     // message does not, so those titles are dropped.
+     if (message.empty())
+         return;
++    if (g_a07_hooks.error_message)
++        g_a07_hooks.error_message(std::string(title), std::string(message));
+     std::lock_guard<std::mutex> lock(s_last_boot_error_mutex);
+     if (s_boot_report_phase == BootReportPhase::CPUThreadInit ||
+         (s_boot_report_phase == BootReportPhase::VMInit && std::this_thread::get_id() != s_boot_report_thread))
+@@ -5298,6 +5314,8 @@ void Host::RequestResizeHostDisplay(s32 width, s32 height)
+ 
+ void Host::OnVMStarting()
+ {
++    if (g_a07_hooks.vm_starting)
++        g_a07_hooks.vm_starting();
+ }
+ 
+ void Host::OnVMStarted()
+@@ -5305,6 +5323,8 @@ void Host::OnVMStarted()
+     // The GS device is open by now. A BIOS-only start has no game program to start, so this is
+     // the only point at which that boot can get the notice.
+     PostMaliSX2NoticeIfDue();
++    if (g_a07_hooks.vm_started)
++        g_a07_hooks.vm_started();
+ }
+ 
+ void Host::OnVMDestroyed()
+-- 
+2.43.0
+

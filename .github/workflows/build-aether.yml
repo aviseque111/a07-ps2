@@ -1,0 +1,184 @@
+name: Build A07 core for the AetherSX2 screens
+
+# Started by hand (a07_aether_build.sh does it from Termux).
+# This builds only our own and open-source parts: the emulator core (ARMSX2 + PCSX2 + our changes
+# and bridge), its helper libraries, the bridge's Java classes and the core's data files.
+# It contains nothing from AetherSX2. The final app is put together on your phone, from your own copy
+# of AetherSX2 (a07_aether_make.sh).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # only to put the build log on the build-logs branch
+
+concurrency:
+  group: build-a07-aether
+  cancel-in-progress: true
+
+env:
+  # ARMSX2 source this core is built from. app/patches applies to exactly this commit.
+  UPSTREAM_COMMIT: 2232a8133a5ccaab539110205b2a15fe902ce220
+  # Switches the bridge on in the core's CMake build (see platforms/android/app/src/main/cpp/CMakeLists.txt).
+  A07_AETHER_BRIDGE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build the core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Get the recipe
+        uses: actions/checkout@v7
+        with:
+          path: recipe
+          persist-credentials: false
+
+      - name: Get the emulator source
+        uses: actions/checkout@v7
+        with:
+          repository: ARMSX2/ARMSX2
+          ref: ${{ env.UPSTREAM_COMMIT }}
+          path: src
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Apply our changes
+        working-directory: src
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          for p in "$GITHUB_WORKSPACE"/recipe/app/patches/*.patch; do
+            echo "applying ${p##*/}"
+            git apply --whitespace=nowarn "$p"
+          done 2>&1 | tee "$RUNNER_TEMP/logs/patches.log"
+          test -f platforms/aether/cpp/a07_native.cpp
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install NDK, CMake and the tools for the Java part
+        run: |
+          { yes | sdkmanager "ndk;29.0.14206865" "cmake;3.31.6" "platforms;android-34" "build-tools;34.0.0" >/dev/null || true; } 2>&1 | tee "$RUNNER_TEMP/logs/sdk.log"
+          test -d "$ANDROID_HOME/ndk/29.0.14206865" || { echo "error: the NDK did not install" | tee -a "$RUNNER_TEMP/logs/sdk.log"; exit 1; }
+          test -f "$ANDROID_HOME/platforms/android-34/android.jar" || { echo "error: android.jar did not install" | tee -a "$RUNNER_TEMP/logs/sdk.log"; exit 1; }
+          test -x "$ANDROID_HOME/build-tools/34.0.0/d8" || { echo "error: d8 did not install" | tee -a "$RUNNER_TEMP/logs/sdk.log"; exit 1; }
+
+      # Quick (a minute): a mistake in the bridge's Java code shows up here, not after the long native build.
+      - name: Build the Java part of the bridge (classes2.dex)
+        run: |
+          work="$RUNNER_TEMP/dexwork"
+          jar="$ANDROID_HOME/platforms/android-34/android.jar"
+          sh src/platforms/aether/build-dex-sources.sh "$PWD/src" "$work" "$jar" 2>&1 | tee "$RUNNER_TEMP/logs/dex.log"
+          find "$work/classes" -name '*.class' | sort > "$work/classes.txt"
+          echo "classes: $(wc -l < "$work/classes.txt")" | tee -a "$RUNNER_TEMP/logs/dex.log"
+          mkdir -p "$work/out"
+          "$ANDROID_HOME/build-tools/34.0.0/d8" --release --min-api 26 --lib "$jar" --output "$work/out" \
+            $(cat "$work/classes.txt") 2>&1 | tee -a "$RUNNER_TEMP/logs/dex.log"
+          test -s "$work/out/classes.dex"
+          for name in a07/bridge/Bridge kr/co/iefriends/pcsx2/NativeApp org/libsdl/app/SDL; do
+            grep -a -q -F "L$name;" "$work/out/classes.dex" || { echo "error: $name is not in classes.dex" | tee -a "$RUNNER_TEMP/logs/dex.log"; exit 1; }
+          done
+          ls -l "$work/out/classes.dex" | tee -a "$RUNNER_TEMP/logs/dex.log"
+
+      - name: Fetch shader compiler sources
+        working-directory: src/platforms/android
+        run: python3 app/src/main/cpp/3rdparty/shaderc/utils/git-sync-deps 2>&1 | tee "$RUNNER_TEMP/logs/deps.log"
+
+      - name: Install Rust Android target
+        run: rustup target add aarch64-linux-android 2>&1 | tee "$RUNNER_TEMP/logs/rust.log"
+
+      # The same speed-optimised recipe ARMSX2 releases for Android 15 phones with ARMv8.2 processors:
+      # profile-guided and link-time optimisation. The APK that comes out is only a carrier for the
+      # native libraries and data files; it is signed with a throw-away key and never used.
+      - name: Build the core
+        working-directory: src/platforms/android
+        run: |
+          ./gradlew :app:assembleGithubRelease --stacktrace \
+            -Parmsx2.minSdk=35 \
+            -Parmsx2.march=armv8.2-a+fp16+dotprod \
+            -Parmsx2.pgo=optimize \
+            -Parmsx2.pgoProfile="$PWD/pgo/armsx2.profdata" \
+            -Parmsx2.applicationId=io.github.aviseque111.a07core \
+            -Parmsx2.appLabel="A07 core" \
+            -Parmsx2.inAppUpdater=false \
+            -Parmsx2.versionCode="$((1000 + GITHUB_RUN_NUMBER))" \
+            -Parmsx2.versionName="0.2.$GITHUB_RUN_NUMBER" \
+            -Parmsx2.commit="${GITHUB_SHA::10}" 2>&1 | tee "$RUNNER_TEMP/logs/build.log"
+
+      - name: Collect the parts
+        run: |
+          shopt -s nullglob
+          apks=(src/platforms/android/app/build/outputs/apk/github/release/*.apk)
+          [ "${#apks[@]}" -eq 1 ] || { echo "error: expected one APK, found ${#apks[@]}" | tee "$RUNNER_TEMP/logs/check.log"; exit 1; }
+          carrier="$RUNNER_TEMP/carrier"
+          mkdir -p "$carrier"
+          unzip -q -o "${apks[0]}" 'lib/arm64-v8a/*' 'assets/resources/*' -d "$carrier"
+          out="$RUNNER_TEMP/core"
+          rm -rf "$out"
+          mkdir -p "$out/lib/arm64-v8a" "$out/assets"
+          cp "$carrier"/lib/arm64-v8a/*.so "$out/lib/arm64-v8a/"
+          cp -R "$carrier/assets/resources" "$out/assets/a07res"
+          cp "$RUNNER_TEMP/dexwork/out/classes.dex" "$out/classes2.dex"
+          {
+            echo "run: $GITHUB_RUN_NUMBER"
+            echo "recipe: $GITHUB_SHA"
+            echo "core source: ARMSX2 $UPSTREAM_COMMIT plus app/patches"
+            echo "libraries:"
+            ( cd "$out" && sha256sum lib/arm64-v8a/*.so classes2.dex )
+            echo "data files: $(find "$out/assets/a07res" -type f | wc -l)"
+          } | tee "$out/A07-CORE.txt" "$RUNNER_TEMP/logs/check.log"
+          core="$out/lib/arm64-v8a/libemucore.so"
+          test -s "$core" || { echo "error: libemucore.so is missing" | tee -a "$RUNNER_TEMP/logs/check.log"; exit 1; }
+          for word in Java_xyz_aethersx2_android_NativeLibrary_initialize Java_xyz_aethersx2_android_NativeLibrary_runVMThread HeavyGlowEffects HeavyCloudyEffects; do
+            n=$(grep -a -o -F "$word" "$core" | wc -l || true)
+            echo "$word: $n" | tee -a "$RUNNER_TEMP/logs/check.log"
+            [ "$n" -gt 0 ] || { echo "error: $word is not in the core" | tee -a "$RUNNER_TEMP/logs/check.log"; exit 1; }
+          done
+          for lib in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
+            test -s "$out/lib/arm64-v8a/$lib" || { echo "error: $lib is missing" | tee -a "$RUNNER_TEMP/logs/check.log"; exit 1; }
+          done
+          # The GS shaders and the game database are compiled into the core; the rest is these files.
+          test -s "$out/assets/a07res/patches.zip" ||
+            { echo "error: the data files are missing" | tee -a "$RUNNER_TEMP/logs/check.log"; exit 1; }
+
+      - name: Keep the parts
+        uses: actions/upload-artifact@v7
+        with:
+          name: a07-core
+          path: ${{ runner.temp }}/core
+          if-no-files-found: error
+          retention-days: 30
+
+      # Replaces the build-logs branch with this run's log. It never touches the main branch.
+      - name: Publish the build log
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          cd "$RUNNER_TEMP/logs"
+          printf 'run=%s result=%s recipe=%s workflow=aether\n' "$GITHUB_RUN_NUMBER" "$RESULT" "$GITHUB_SHA" > summary.txt
+          df -h / >> summary.txt
+          grep -h -n -E '(^e: |[ :]error:|error\[|FAILED|What went wrong|No space left|Killed)' ./*.log > errors.txt || true
+          for f in ./*.log ./errors.txt; do
+            if [ -f "$f" ] && [ "$(stat -c %s "$f")" -gt 8000000 ]; then
+              tail -c 8000000 "$f" > "$f.tail"
+              mv "$f.tail" "$f"
+            fi
+          done
+          git init -q -b build-logs
+          git add -A
+          git -c user.name=build -c user.email=build@users.noreply.github.com commit -q -m "build log $GITHUB_RUN_NUMBER ($RESULT)"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" build-logs
