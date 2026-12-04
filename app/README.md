@@ -16,22 +16,11 @@ here were written with Claude. This is not an official ARMSX2 or PCSX2 build.
    2 (Remove), and `HeavyEffectLimit` (default 4).
 2. Menu rows for them in the app's graphics settings and in the in-game menu.
 3. A build option which turns the in-app updater off.
-4. A bridge (`platforms/aether`, off unless `A07_AETHER_BRIDGE` is set, so the plain ARMSX2 app
-   is unchanged) that lets the AetherSX2 screens drive this core, plus a few optional hooks in
-   the core (`common/A07Hooks.h`, all null unless a front end sets them).
 
-## Two builds
-
-* **A07 PS2 app** (`build-app.yml`): the plain ARMSX2 app with changes 1 to 3. Run `a07_build.sh`.
-* **A07 core for the AetherSX2 screens** (`build-aether.yml`): only the core, its libraries, the
-  bridge's Java classes and the core's data files, nothing from AetherSX2. Run `a07_aether_build.sh`
-  in Termux, then `a07_aether_make.sh`, which builds the app on the phone from the player's own
-  copy of AetherSX2 (AetherSX2 is licensed CC BY-NC-ND 4.0, so it is never put on GitHub).
-
-Tested only with a replay tool on a computer (changes 1 and 2) and on a phone (change 1 to 3).
+Tested only with a replay tool on a computer. Not yet tested on a phone.
 
 ## Building
 
-Run `a07_build.sh` / `a07_aether_build.sh` in Termux, or start the workflow on the Actions page.
-`build-app.yml` needs the secrets `A07_KEYSTORE_B64` and `A07_KEYSTORE_PASS` (a PKCS12 key with
-the alias `a07`); `build-aether.yml` needs none.
+Run `a07_build.sh` in Termux, or start the "Build A07 PS2 app" workflow on the
+Actions page. The workflow needs the secrets `A07_KEYSTORE_B64` and
+`A07_KEYSTORE_PASS` (a PKCS12 key with the alias `a07`).
