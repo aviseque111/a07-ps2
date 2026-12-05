@@ -1,0 +1,32 @@
+> Task :app:checkNoWindowModals
+> Task :app:generateLicenseDocs
+> Task :app:generateSharedResources
+> Task :app:preBuild
+> Task :app:preGithubReleaseBuild
+> Task :app:generateGithubReleaseBuildConfig
+> Task :app:generateGithubReleaseResources
+> Task :app:packageGithubReleaseResources
+> Task :app:processGithubReleaseNavigationResources
+> Task :app:parseGithubReleaseLocalResources
+> Task :app:generateGithubReleaseRFile
+> Task :app:compileGithubReleaseKotlin
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/ShaderRepo.kt:180:28 Java type mismatch: inferred type is 'File?', but 'File' was expected.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/discord/DiscordAuthActivity.kt:104:9 'fun overridePendingTransition(p0: Int, p1: Int): Unit' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/input/SoftKeyboard.kt:57:63 'static field SHOW_IMPLICIT: Int' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/input/UsbRumble.kt:303:49 'fun <T : Parcelable!> getParcelableExtra(p0: String!): T?' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/input/UsbRumble.kt:312:47 'fun <T : Parcelable!> getParcelableExtra(p0: String!): T?' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/runtime/MainActivityRuntime.kt:2718:20 'var isStatusBarContrastEnforced: Boolean' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/runtime/MainActivityRuntime.kt:2870:16 'var statusBarColor: Int' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/runtime/MainActivityRuntime.kt:2871:16 'var navigationBarColor: Int' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/ui/home/HomeScreen.kt:2315:30 Condition is always 'true'.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/ui/home/IconGl.kt:263:19 Condition is always 'true'.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/ui/patches/PatchManagerScreen.kt:153:50 'val LocalClipboardManager: ProvidableCompositionLocal<ClipboardManager>' is deprecated. Use LocalClipboard instead which supports suspend functions.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/ui/settings/InfoTab.kt:26:8 'interface ClipboardManager : Any' is deprecated. Use Clipboard instead, which supports suspend functions.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/ui/settings/InfoTab.kt:60:21 'val LocalClipboardManager: ProvidableCompositionLocal<ClipboardManager>' is deprecated. Use LocalClipboard instead which supports suspend functions.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/ui/settings/InfoTab.kt:212:62 'interface ClipboardManager : Any' is deprecated. Use Clipboard instead, which supports suspend functions.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/ui/settings/SettingsWidgets.kt:870:62 'val currentCompositeKeyHash: Int' is deprecated. Prefer the higher-precision currentCompositeKeyHashCode.
+w: file:///home/runner/work/a07-ps2/a07-ps2/src/platforms/android/app/src/main/java/com/armsx2/ui/settings/SkinsTab.kt:226:26 Condition is always 'true'.
+
+BUILD SUCCESSFUL in 1m 22s
+10 actionable tasks: 10 executed
+Consider enabling configuration cache to speed up this build: https://docs.gradle.org/9.4.1/userguide/configuration_cache_enabling.html

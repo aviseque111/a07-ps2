@@ -1,0 +1,3 @@
+run=3 result=success recipe=0c4ada5c20af98f48fa7e5ffda86a94b9899c821
+Filesystem            Size  Used Avail Use% Mounted on
+/dev/mapper/cow-root  145G   64G   81G  45% /
