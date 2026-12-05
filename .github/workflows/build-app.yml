@@ -61,6 +61,8 @@ jobs:
             echo "applying ${p##*/}"
             git apply --whitespace=nowarn "$p"
           done 2>&1 | tee "$RUNNER_TEMP/logs/patches.log"
+          # The NetherSX2 Old controller art is not part of this app (only the NetherSX2 skin is)
+          rm -rf platforms/android/app/src/main/assets/controller_skins/nethersx2_old
 
       - name: Set up Java
         uses: actions/setup-java@v4
